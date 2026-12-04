@@ -208,7 +208,8 @@ impl Expr {
             });
         }
         if op.is_predicate() {
-            let c = comparison_common_type(&left.data_type(), &right.data_type())?;
+            let types = (left.data_type(), right.data_type());
+            let c = comparison_common_type(&types.0, &types.1)?;
             let left = wrap_cast(left, c.left);
             let right = wrap_cast(right, c.right);
             return Ok(Expr::Binary {

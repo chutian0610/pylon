@@ -113,6 +113,7 @@ impl State {
         self.aggregate.is_some()
     }
 
+    #[allow(clippy::result_large_err)]
     pub(crate) fn push(&self, morsel: &RecordBatch) -> Result<(), ExecError> {
         if let Some(aggregate) = &self.aggregate {
             aggregate.update(morsel)?;
@@ -168,6 +169,7 @@ impl Value {
 #[derive(Debug, Clone, Default)]
 struct AggValue {
     count: i64,
+    avg_decimal_count: i64,
     sum_i64: i64,
     sum_f64: f64,
     sum_decimal: i128,
@@ -180,6 +182,7 @@ pub(crate) struct HashAggregateState {
     groups: Mutex<HashMap<Vec<u8>, Vec<AggValue>>>,
 }
 
+#[allow(clippy::result_large_err)]
 fn decode_group_keys(
     spec: &pylon_plan::AggregateSpec,
     encoded_keys: &[Vec<u8>],
@@ -205,6 +208,7 @@ fn decode_group_keys(
     Ok(decoded)
 }
 
+#[allow(clippy::result_large_err)]
 fn build_aggregate_arrays(
     spec: &pylon_plan::AggregateSpec,
     values: &[Vec<AggValue>],
@@ -222,6 +226,7 @@ fn build_aggregate_arrays(
         .collect()
 }
 
+#[allow(clippy::result_large_err)]
 fn build_aggregate_array(agg: &AggExpr, values: &[&AggValue]) -> Result<ArrayRef, ExecError> {
     match agg.func {
         AggFunc::Count => Ok(Arc::new(arrow::array::Int64Array::from(
@@ -249,21 +254,59 @@ fn build_aggregate_array(agg: &AggExpr, values: &[&AggValue]) -> Result<ArrayRef
                 "Aggregate: unsupported SUM output type {data_type}"
             ))),
         },
-        AggFunc::Avg => {
-            let array = arrow::array::Float64Array::from(
-                values
-                    .iter()
-                    .map(|value| {
-                        if value.count == 0 {
-                            f64::NAN
-                        } else {
-                            value.sum_f64 / value.count as f64
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            Ok(Arc::new(array))
-        }
+        AggFunc::Avg => match &agg.data_type {
+            arrow::datatypes::DataType::Float64 => {
+                let array = arrow::array::Float64Array::from(
+                    values
+                        .iter()
+                        .map(|value| {
+                            if value.count == 0 {
+                                f64::NAN
+                            } else {
+                                value.sum_f64 / value.count as f64
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                Ok(Arc::new(array))
+            }
+            arrow::datatypes::DataType::Decimal128(precision, scale) => {
+                let arg_scale = agg
+                    .arg
+                    .as_ref()
+                    .map_or(Ok(0), |arg| decimal_scale(&arg.data_type()))?;
+                let mut overflow = None;
+                let array = arrow::array::Decimal128Array::from(
+                    values
+                        .iter()
+                        .map(|value| {
+                            if value.avg_decimal_count == 0 {
+                                None
+                            } else {
+                                match scale_decimal(value.sum_decimal, arg_scale, *scale, "AVG") {
+                                    Ok(scaled) => {
+                                        scaled.checked_div(i128::from(value.avg_decimal_count))
+                                    }
+                                    Err(err) => {
+                                        overflow = Some(err);
+                                        None
+                                    }
+                                }
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|err| ExecError::Operator(format!("Aggregate: {err}")))?;
+                if let Some(err) = overflow {
+                    return Err(err);
+                }
+                Ok(Arc::new(array))
+            }
+            data_type => Err(ExecError::Operator(format!(
+                "Aggregate: unsupported AVG output type {data_type}"
+            ))),
+        },
         AggFunc::Min | AggFunc::Max => {
             let arg_type = agg
                 .arg
@@ -320,6 +363,33 @@ fn build_aggregate_array(agg: &AggExpr, values: &[&AggValue]) -> Result<ArrayRef
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn decimal_scale(data_type: &arrow::datatypes::DataType) -> Result<i8, ExecError> {
+    match data_type {
+        arrow::datatypes::DataType::Decimal128(_, scale) => Ok(*scale),
+        data_type => Err(ExecError::Operator(format!(
+            "Aggregate: decimal aggregate requires Decimal128, got {data_type}"
+        ))),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn scale_decimal(
+    value: i128,
+    input_scale: i8,
+    output_scale: i8,
+    context: &str,
+) -> Result<i128, ExecError> {
+    let exponent = i32::from(output_scale) - i32::from(input_scale);
+    let scaled = if exponent >= 0 {
+        value.checked_mul(10_i128.pow(exponent as u32))
+    } else {
+        value.checked_div(10_i128.pow((-exponent) as u32))
+    };
+    scaled.ok_or_else(|| ExecError::Operator(format!("Aggregate: {context} decimal overflow")))
+}
+
+#[allow(clippy::result_large_err)]
 fn sort_morsels(
     morsels: Vec<RecordBatch>,
     sort: &pylon_plan::SortSpec,
@@ -408,6 +478,7 @@ impl HashAggregateState {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn update(&self, morsel: &RecordBatch) -> Result<(), ExecError> {
         if morsel.num_rows() == 0 {
             return Ok(());
@@ -478,7 +549,15 @@ impl HashAggregateState {
             for (agg_index, agg) in self.spec.aggs.iter().enumerate() {
                 let state = &mut states[agg_index];
                 match agg.func {
-                    AggFunc::Count => state.count += 1,
+                    AggFunc::Count => {
+                        if let Some(array) = &arg_arrays[agg_index] {
+                            if !array.is_null(row) {
+                                state.count += 1;
+                            }
+                        } else {
+                            state.count += 1;
+                        }
+                    }
                     AggFunc::Sum | AggFunc::Avg => {
                         let Some(array) = arg_arrays[agg_index].as_ref() else {
                             continue;
@@ -494,7 +573,30 @@ impl HashAggregateState {
                                 state.sum_f64 += value as f64;
                             }
                             Value::Float(value) => state.sum_f64 += value,
-                            Value::Decimal(value) => state.sum_decimal += value,
+                            Value::Decimal(value) => {
+                                let input_scale = decimal_scale(&self.arg_types[agg_index])?;
+                                if agg.func == AggFunc::Sum {
+                                    let output_scale = decimal_scale(&agg.data_type)?;
+                                    let normalized =
+                                        scale_decimal(value, input_scale, output_scale, "SUM")?;
+                                    state.sum_decimal = state
+                                        .sum_decimal
+                                        .checked_add(normalized)
+                                        .ok_or_else(|| {
+                                        ExecError::Operator(
+                                            "Aggregate: SUM decimal overflow".into(),
+                                        )
+                                    })?;
+                                } else {
+                                    state.avg_decimal_count += 1;
+                                    state.sum_decimal =
+                                        state.sum_decimal.checked_add(value).ok_or_else(|| {
+                                            ExecError::Operator(
+                                                "Aggregate: AVG decimal overflow".into(),
+                                            )
+                                        })?;
+                                }
+                            }
                         }
                     }
                     AggFunc::Min | AggFunc::Max => {
@@ -523,6 +625,7 @@ impl HashAggregateState {
         Ok(())
     }
 
+    #[allow(clippy::result_large_err)]
     fn finalize(&self) -> Result<Vec<RecordBatch>, ExecError> {
         let groups = self
             .groups
@@ -549,7 +652,10 @@ impl HashAggregateState {
         let mut keys = Vec::with_capacity(groups.len());
         let mut values = Vec::with_capacity(groups.len());
         for (key, mut value) in groups {
-            value.resize_with(self.spec.aggs.len(), AggValue::default);
+            let required = self.spec.aggs.len();
+            if value.len() < required {
+                value.resize_with(required, AggValue::default);
+            }
             keys.push(key);
             values.push(value);
         }
@@ -568,6 +674,7 @@ impl PipelineDriver {
     /// 同步驱动一条 Pipeline，返回结果 Morsel 列表（顺序不保证）。
     ///
     /// 内部自建 tokio runtime 承担 IO，并派生专用计算线程；调用方无需在异步上下文中。
+    #[allow(clippy::result_large_err)]
     pub fn run(&self, pipeline: &Pipeline) -> Result<Vec<RecordBatch>, ExecError> {
         if pipeline.limit == Some(0) || pipeline.scan.splits.is_empty() {
             return Ok(Vec::new());

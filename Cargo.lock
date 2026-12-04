@@ -2433,6 +2433,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "clap",
+ "parquet",
  "pylon-exec",
  "pylon-plan",
  "pylon-sql",

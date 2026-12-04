@@ -12,6 +12,7 @@ use pylon_plan::Operator;
 use crate::ExecError;
 
 /// 对单个 Morsel 执行一个算子。
+#[allow(clippy::result_large_err)]
 pub(crate) fn eval(op: &Operator, morsel: &RecordBatch) -> Result<RecordBatch, ExecError> {
     match op {
         Operator::Filter { predicate } => {

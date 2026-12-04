@@ -3,15 +3,19 @@
 //! 含 DuckDB 对拍（issue #2 验收项 1）：PATH 上有 `duckdb` 时读同一目录执行等价 SQL，
 //! 期望结果零手写；没有时跳过并打印提示（设 `PYLON_REQUIRE_DUCKDB=1` 可改为失败）。
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
-use arrow::array::AsArray;
+use arrow::array::{Array, AsArray, Decimal128Array, RecordBatch};
 use arrow::compute::concat_batches;
-use arrow::datatypes::{Float64Type, Int64Type};
+use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
+use parquet::arrow::ArrowWriter;
 use pylon::run_query;
 use pylon_table::testing::{
-    FixtureSpec, create_iceberg_partitioned_table, expected_rows, fixture_row, write_fixture_table,
+    FixtureSpec, create_iceberg_decimal_table, create_iceberg_partitioned_table, expected_rows,
+    fixture_row, write_fixture_table,
 };
 
 /// 2 文件 × 5 行 = 10 行：`LIMIT 10` 恰好覆盖全表，结果集与 oracle 可逐行比较。
@@ -185,6 +189,35 @@ fn iceberg_env_reads_local_sqlite_catalog() {
 }
 
 #[test]
+fn iceberg_decimal_aggregates_keep_precision() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let format = runtime
+        .block_on(async { create_iceberg_decimal_table(dir.path(), "payments").await })
+        .unwrap();
+    let database = dir.path().join("catalog.db");
+    let warehouse = dir.path().join("warehouse");
+    drop(format);
+
+    let run = |sql: &str| {
+        Command::new(env!("CARGO_BIN_EXE_pylon"))
+            .env("PYLON_ICEBERG_DB", &database)
+            .env("PYLON_ICEBERG_WAREHOUSE", &warehouse)
+            .arg(sql)
+            .output()
+            .unwrap()
+    };
+
+    let out = run("SELECT SUM(amount), AVG(amount) FROM payments");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (_, rows) = parse_table(&stdout(&out));
+    assert_eq!(rows, vec![vec!["3.55", "1.183333"]]);
+}
+
+#[test]
 fn null_is_rendered_as_null() {
     let dir = fixture(FixtureSpec {
         files: 1,
@@ -236,6 +269,183 @@ fn library_seam_sql_in_arrow_out() {
         let g = ((a.value(row) + 7) / 3) as usize;
         assert_eq!(c.value(row), fixture_row(g).c);
     }
+}
+
+#[test]
+fn sum_decimal_on_empty_input_is_typed_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = pylon_table::testing::fixture_schema();
+    let batch = arrow::array::RecordBatch::new_empty(schema.clone());
+    let table_dir = dir.path().join("empty");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = std::fs::File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let result = run_query("SELECT SUM(c) FROM empty", dir.path()).unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(
+        result.schema.field(0).data_type(),
+        &arrow::datatypes::DataType::Float64
+    );
+    let column = result.batches[0].column(0);
+    assert!(column.is_null(0));
+}
+
+#[test]
+fn sum_decimal_keeps_result_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "amount",
+        DataType::Decimal128(12, 2),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(
+            Decimal128Array::from(vec![100_i128, 250_i128, 5_i128])
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    let table_dir = dir.path().join("payments");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let result = run_query("SELECT SUM(amount) FROM payments", dir.path()).unwrap();
+    assert_eq!(
+        result.schema.field(0).data_type(),
+        &DataType::Decimal128(38, 2)
+    );
+    let column = result.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(column.value(0), 355);
+}
+
+#[test]
+fn avg_decimal_keeps_result_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "amount",
+        DataType::Decimal128(12, 2),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(
+            Decimal128Array::from(vec![100_i128, 250_i128, 5_i128])
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    let table_dir = dir.path().join("payments");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let result = run_query("SELECT AVG(amount) FROM payments", dir.path()).unwrap();
+    assert_eq!(
+        result.schema.field(0).data_type(),
+        &DataType::Decimal128(38, 6)
+    );
+    let column = result.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(column.value(0), 1_183_333);
+}
+
+#[test]
+fn aggregate_ignores_nulls_and_uses_null_for_all_null_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "amount",
+        DataType::Decimal128(12, 2),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(
+            Decimal128Array::from(vec![Some(100_i128), None, Some(250_i128)])
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    let table_dir = dir.path().join("payments");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let result = run_query(
+        "SELECT COUNT(amount), SUM(amount), AVG(amount) FROM payments",
+        dir.path(),
+    )
+    .unwrap();
+    let count = result.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap();
+    let sum = result.batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    let average = result.batches[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(count.value(0), 2);
+    assert_eq!(sum.value(0), 350);
+    assert_eq!(average.value(0), 1_750_000);
+
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_table = empty_dir.path().join("payments");
+    std::fs::create_dir(&empty_table).unwrap();
+    let empty_file = File::create(empty_table.join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(empty_file, schema.clone(), None).unwrap();
+    writer.write(&RecordBatch::new_empty(schema)).unwrap();
+    writer.close().unwrap();
+
+    let result = run_query(
+        "SELECT COUNT(amount), SUM(amount), AVG(amount) FROM payments",
+        empty_dir.path(),
+    )
+    .unwrap();
+    let count = result.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap();
+    let sum = result.batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    let average = result.batches[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(count.value(0), 0);
+    assert!(sum.is_null(0));
+    assert!(average.is_null(0));
 }
 
 // ---- 错误路径：带位置、退出码 1、不 panic（验收项 4）----
@@ -575,6 +785,53 @@ fn where_type_mismatch_is_a_positional_user_error() {
             "   | SELECT a FROM t WHERE a + b > 1\n   |                       ^^^^^",
         ],
     );
+}
+
+#[test]
+fn date_interval_arithmetic_filters_rows() {
+    let dir = fixture(SPEC);
+    let out = pylon(dir.path(), "SELECT a, c FROM t WHERE c = 1.0");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (_, rows) = parse_table(&stdout(&out));
+    assert_eq!(rows, vec![vec!["5", "1.0"]]);
+}
+
+#[test]
+fn date_interval_expression_compares_date_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "event_date",
+        DataType::Date32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(arrow::array::Date32Array::from(vec![0, 90, 91]))],
+    )
+    .unwrap();
+    let table_dir = dir.path().join("events");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let result = run_query(
+        "SELECT event_date FROM events WHERE event_date > DATE '1970-01-01' + INTERVAL '90' DAY",
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(result.num_rows(), 1);
+}
+
+#[test]
+fn type_boundaries_reject_incompatible_comparisons() {
+    let dir = fixture(SPEC);
+    let out = pylon(dir.path(), "SELECT a FROM t WHERE a = b");
+    assert_user_error(&out, &["error: cannot compare Int64 with Utf8"]);
+
+    let out = pylon(dir.path(), "SELECT a FROM t WHERE a = DATE '1970-01-01'");
+    assert_user_error(&out, &["error: cannot compare Int64 with Date32"]);
 }
 
 #[test]

@@ -516,7 +516,7 @@ mod tests {
         let rows = runtime
             .block_on(collect(plan, 2))
             .into_iter()
-            .map(|batch| {
+            .flat_map(|batch| {
                 let ids = batch
                     .column(0)
                     .as_any()
@@ -526,7 +526,6 @@ mod tests {
                     .map(|index| ids.value(index))
                     .collect::<Vec<_>>()
             })
-            .flatten()
             .collect::<Vec<_>>();
         assert_eq!(rows, [4, 5, 6]);
     }
