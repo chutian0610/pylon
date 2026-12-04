@@ -367,25 +367,11 @@ fn aggregate_projection_is_planned() {
 }
 
 #[test]
-fn group_order_distinct_are_not_planned_yet() {
+fn group_order_distinct_are_physically_planned() {
     let (_dir, format) = fixture();
-    let err = plan("SELECT a FROM t GROUP BY a", &format).unwrap_err();
-    assert!(
-        matches!(&err, PlanError::Unsupported { what, .. } if *what == "GROUP BY"),
-        "{err:?}"
-    );
-
-    let err = plan("SELECT a FROM t ORDER BY a", &format).unwrap_err();
-    assert!(
-        matches!(&err, PlanError::Unsupported { what, .. } if *what == "ORDER BY"),
-        "{err:?}"
-    );
-
-    let err = plan("SELECT DISTINCT a FROM t", &format).unwrap_err();
-    assert!(
-        matches!(&err, PlanError::Unsupported { span, what } if *span == Span::new(7, 15) && *what == "DISTINCT"),
-        "{err:?}"
-    );
+    assert!(plan("SELECT a FROM t GROUP BY a", &format).is_ok());
+    assert!(plan("SELECT a FROM t ORDER BY a", &format).is_ok());
+    assert!(plan("SELECT DISTINCT a FROM t", &format).is_ok());
 }
 
 #[test]
@@ -409,7 +395,7 @@ fn show_tables_and_describe_execute_metadata() {
     assert_eq!(types.value(0), "Int64");
 }
 
-/// 聚合查询的逻辑计划完整可解释（物理拒绝不影响 --explain 逻辑部分）。
+/// 聚合查询的逻辑计划完整可解释。
 #[test]
 fn aggregate_logical_plan_is_explainable() {
     let (_dir, format) = fixture();
@@ -422,23 +408,8 @@ fn aggregate_logical_plan_is_explainable() {
     );
     assert!(text.contains("Filter (a > 0)"), "{text}");
     assert!(text.contains("Scan t [a, b] pushed=[a > 0]"), "{text}");
-    // GROUP BY 优先被物理化拒绝，且带聚合位置
-    let err = e.pipeline.unwrap_err();
-    assert!(matches!(
-        err,
-        PlanError::Unsupported {
-            what: "GROUP BY",
-            ..
-        }
-    ));
-    let err = plan(sql, &format).unwrap_err();
-    assert!(matches!(
-        err,
-        PlanError::Unsupported {
-            what: "GROUP BY",
-            ..
-        }
-    ));
+    assert!(e.pipeline.is_ok());
+    assert!(plan(sql, &format).is_ok());
 }
 
 /// TableFormat 若违反 scan 投影契约（未按表序去重返回），planner 必须拒绝而非静默错位。

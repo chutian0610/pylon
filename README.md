@@ -25,10 +25,11 @@ SELECT DISTINCT、ORDER BY、LIMIT、SHOW TABLES、DESCRIBE；每个构造有 AS
 快照（`crates/pylon-sql/tests/golden/`），非法输入返回带行列与脱字符的错误。
 Planner 已分层（#4，M1/T3）：AST lowering 为 LogicalPlan（含聚合/排序/DISTINCT 的
 完整逻辑计划），谓词下推 / 投影裁剪 / 常量折叠三条规则，再物理化为线性 Pipeline；
-`pylon --explain "<sql>"` 打印优化前后逻辑计划与物理计划。执行面 = Scan（列裁剪 +
-谓词下推提示，TableFormat 契约已定形）→ Filter → 表达式 Project → Sink(LIMIT)；
-聚合 / 排序 / DISTINCT 的物理算子随 T4 加入（试跑得到带位置的
-"not supported yet"）。表达式层（pylon-expr）按 ADR-0005 用 Arrow 类型做裁决与
+`pylon --explain "<sql>"` 打印优化前后逻辑计划与物理计划。执行面（#5，M1/T4）=
+Scan（列裁剪 + 谓词下推提示，TableFormat 契约已定形）→ Filter → 表达式
+Project → HashAggregate / materialized Sort → Sink(LIMIT)；GROUP BY、聚合表达式、
+SELECT DISTINCT、ORDER BY 与 LIMIT 组合已有跨 Morsel 测试。表达式层（pylon-expr）
+按 ADR-0005 用 Arrow 类型做裁决与
 求值：整数提升、Decimal128 Hive 精度规则、date 与 interval 运算、NULL 三值逻辑。
 `pylon --parse "<sql>"` 可打印完整 AST：
 

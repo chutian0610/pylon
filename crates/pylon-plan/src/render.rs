@@ -140,5 +140,23 @@ pub fn physical(pipeline: &Pipeline) -> String {
             .join(", ");
         out.push_str(&format!("  Aggregate keys=[{keys}] aggs=[{aggs}]\n"));
     }
+    if let Some(sort) = &pipeline.sort {
+        let keys = sort
+            .keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "{} {}",
+                    key.expr,
+                    match key.direction {
+                        pylon_sql::Direction::Asc => "ASC",
+                        pylon_sql::Direction::Desc => "DESC",
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("  Sort [{keys}]\n"));
+    }
     out
 }

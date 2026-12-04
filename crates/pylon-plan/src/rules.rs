@@ -225,15 +225,18 @@ fn remap_plan(plan: &LogicalPlan, needed: &BTreeSet<usize>) -> LogicalPlan {
             distinct,
             input,
         } => {
-            let scan_relative = !*distinct;
+            let scan_relative = false;
             LogicalPlan::Aggregate {
-                keys: keys
-                    .iter()
-                    .map(|k| NamedExpr {
-                        expr: maybe_remap(&k.expr, &map, scan_relative),
-                        name: k.name.clone(),
-                    })
-                    .collect(),
+                keys: if *distinct {
+                    keys.clone()
+                } else {
+                    keys.iter()
+                        .map(|k| NamedExpr {
+                            expr: maybe_remap(&k.expr, &map, scan_relative),
+                            name: k.name.clone(),
+                        })
+                        .collect()
+                },
                 aggs: aggs
                     .iter()
                     .map(|a| {

@@ -20,11 +20,11 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use pylon_expr::Expr;
-use pylon_sql::AggFunc;
-use pylon_sql::{Ident, Span, Statement, SyntaxError, render_at};
+use pylon_sql::{Direction, Ident, Span, Statement, SyntaxError, render_at};
 use pylon_table::{ScanPlan, TableError, TableFormat, normalize_projection};
 
-use logical::{AggExpr, LogicalPlan};
+pub use logical::AggExpr;
+use logical::LogicalPlan;
 
 /// 物理计划：一条线性 Push Pipeline。执行器（pylon-exec）直接消费。
 #[derive(Debug)]
@@ -38,6 +38,8 @@ pub struct Pipeline {
     pub limit: Option<u64>,
     /// 全局聚合 barrier：为空表示普通线性流水线。
     pub aggregate: Option<AggregateSpec>,
+    /// 聚合或投影后的 barrier 排序；`limit` 仅在排序后生效。
+    pub sort: Option<SortSpec>,
 }
 
 /// 物理聚合描述：先按可求值键分组，再执行聚合函数；输出 schema 为 keys + aggs。
@@ -46,6 +48,18 @@ pub struct AggregateSpec {
     pub keys: Vec<Expr>,
     pub aggs: Vec<AggExpr>,
     pub schema: SchemaRef,
+}
+
+/// `ORDER BY` 的物理描述；输出排序由执行器在 barrier 后物化。
+#[derive(Debug, Clone)]
+pub struct SortSpec {
+    pub keys: Vec<SortKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SortKey {
+    pub expr: Expr,
+    pub direction: Direction,
 }
 
 /// 元数据查询计划：`SHOW TABLES` / `DESCRIBE` 直接查询 TableFormat catalog。
@@ -319,6 +333,7 @@ fn lower_and_optimize_query(
 fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, PlanError> {
     let mut limit = None;
     let mut aggregate = None;
+    let mut sort = None;
     let mut project: Option<(Vec<Expr>, SchemaRef)> = None;
     let mut filters: Vec<Expr> = Vec::new();
     let mut node = plan;
@@ -334,9 +349,13 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                 schema,
                 input,
             } => {
-                let plain: Vec<Expr> = exprs.iter().map(|e| e.expr.clone()).collect();
-                project = Some((plain, schema.clone()));
-                node = input;
+                if aggregate.is_some() {
+                    node = input;
+                } else {
+                    let plain: Vec<Expr> = exprs.iter().map(|e| e.expr.clone()).collect();
+                    project = Some((plain, schema.clone()));
+                    node = input;
+                }
             }
             LogicalPlan::Filter { predicate, input } => {
                 filters.push(predicate.clone());
@@ -346,17 +365,9 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                 keys,
                 aggs,
                 schema,
-                span,
-                distinct,
                 input,
                 ..
             } => {
-                if *distinct {
-                    return Err(PlanError::Unsupported {
-                        span: *span,
-                        what: "DISTINCT",
-                    });
-                }
                 aggregate = Some(AggregateSpec {
                     keys: keys.iter().map(|key| key.expr.clone()).collect(),
                     aggs: aggs.clone(),
@@ -364,11 +375,17 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                 });
                 node = input;
             }
-            LogicalPlan::Sort { span, .. } => {
-                return Err(PlanError::Unsupported {
-                    span: *span,
-                    what: "ORDER BY",
+            LogicalPlan::Sort { keys, input, .. } => {
+                sort = Some(SortSpec {
+                    keys: keys
+                        .iter()
+                        .map(|key| SortKey {
+                            expr: key.expr.clone(),
+                            direction: key.direction,
+                        })
+                        .collect(),
                 });
+                node = input;
             }
             LogicalPlan::Scan { .. } => break,
         }
@@ -377,13 +394,14 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
     let LogicalPlan::Scan { .. } = node else {
         return Err(PlanError::Internal("physical lowering 丢失 Scan".into()));
     };
-    physical_scan(node, limit, aggregate, project, filters, format)
+    physical_scan(node, limit, aggregate, sort, project, filters, format)
 }
 
 fn physical_scan(
     plan: &LogicalPlan,
     limit: Option<u64>,
     aggregate: Option<AggregateSpec>,
+    sort: Option<SortSpec>,
     project: Option<(Vec<Expr>, SchemaRef)>,
     filters: Vec<Expr>,
     format: &dyn TableFormat,
@@ -398,15 +416,6 @@ fn physical_scan(
     else {
         return Err(PlanError::Internal("physical lowering 丢失 Scan".into()));
     };
-    let aggregate_span = plan
-        .input()
-        .and_then(|input| match input.as_ref() {
-            LogicalPlan::Aggregate { span, .. } => Some(span),
-            _ => None,
-        })
-        .copied()
-        .unwrap_or_else(|| Span::new(0, 0));
-
     let projection = aggregate
         .is_none()
         .then(|| normalize_projection(table, Some(columns), table_schema.fields().len()))
@@ -455,36 +464,8 @@ fn physical_scan(
         }
         None => scan_schema.clone(),
     };
-
-    if let Some(aggregate) = &aggregate {
-        let projection_matches = project.as_ref().is_none_or(|(exprs, _)| {
-            exprs.len() == aggregate.schema.fields().len()
-                && exprs.iter().enumerate().all(|(index, expr)| {
-                    matches!(expr, Expr::Column { index: column_index, .. } if *column_index == index)
-                })
-        });
-        if !aggregate.keys.is_empty() {
-            return Err(PlanError::Unsupported {
-                span: aggregate_span,
-                what: "GROUP BY",
-            });
-        }
-        if !projection_matches {
-            return Err(PlanError::Unsupported {
-                span: aggregate_span,
-                what: "aggregate expressions",
-            });
-        }
-        if !aggregate
-            .aggs
-            .iter()
-            .all(|agg| agg.func == AggFunc::Count && agg.arg.is_none())
-        {
-            return Err(PlanError::Unsupported {
-                span: aggregate_span,
-                what: "non-COUNT aggregate functions",
-            });
-        }
+    if aggregate.is_some() {
+        ops.clear();
     }
 
     Ok(Pipeline {
@@ -497,6 +478,7 @@ fn physical_scan(
             .map_or(output_schema, |aggregate| aggregate.schema.clone()),
         limit,
         aggregate,
+        sort,
     })
 }
 

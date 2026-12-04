@@ -599,7 +599,7 @@ fn explain_prints_both_logical_levels_and_physical() {
 }
 
 #[test]
-fn explain_of_aggregate_shows_logical_and_names_physical_gap() {
+fn explain_of_aggregate_shows_physical_pipeline() {
     let dir = fixture(SPEC);
     let out = Command::new(env!("CARGO_BIN_EXE_pylon"))
         .arg("--explain")
@@ -614,11 +614,15 @@ fn explain_of_aggregate_shows_logical_and_names_physical_gap() {
         text.contains("Aggregate keys=[b] aggs=[count(*)]"),
         "{text}"
     );
-    assert!(text.contains("physical: not planned yet"), "{text}");
+    assert!(text.contains("physical:"), "{text}");
+    assert!(
+        text.contains("Aggregate keys=[b] aggs=[count(*)]"),
+        "{text}"
+    );
 
     // 执行路径仍是带位置的用户错误
     let out = pylon(dir.path(), "SELECT b, COUNT(*) FROM t GROUP BY b");
-    assert_user_error(&out, &["GROUP BY is not supported yet"]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 #[test]

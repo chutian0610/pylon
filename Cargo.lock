@@ -2452,6 +2452,7 @@ dependencies = [
  "parquet",
  "pylon-expr",
  "pylon-plan",
+ "pylon-sql",
  "pylon-table",
  "tempfile",
  "thiserror",

@@ -111,7 +111,6 @@ fn lower_query(q: &Query, table_schema: SchemaRef) -> Result<LogicalPlan, PlanEr
         input: Arc::new(input),
     };
 
-    // DISTINCT：以全输出列 GROUP BY 实现（父 spec 决策）
     let distinct = match q.distinct {
         Some(span) => {
             let outputs: Vec<NamedExpr> = project
