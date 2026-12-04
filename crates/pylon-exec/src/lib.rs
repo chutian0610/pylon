@@ -326,7 +326,6 @@ fn sort_morsels(
     schema: SchemaRef,
 ) -> Result<Vec<RecordBatch>, ExecError> {
     let total_rows: usize = morsels.iter().map(|batch| batch.num_rows()).sum();
-    eprintln!("sort rows={total_rows} batches={}", morsels.len());
     if total_rows == 0 {
         return Ok(Vec::new());
     }
