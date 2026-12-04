@@ -2,14 +2,16 @@
 
 use std::collections::HashSet;
 
-use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::array::{Array, AsArray, Decimal128Array, RecordBatch};
 use arrow::compute::concat_batches;
-use arrow::datatypes::{Float64Type, Int64Type};
+use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
+use parquet::arrow::ArrowWriter;
 use pylon_exec::{ExecError, PipelineDriver};
 use pylon_plan::{Operator, Pipeline, plan};
 use pylon_table::ParquetDirFormat;
 use pylon_table::testing::{FixtureSpec, expected_rows, fixture_row, write_fixture_table};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // 3 个文件 × 2500 行：跨文件、跨 row group（每 1024 行一个）、跨 morsel 边界
 const SPEC: FixtureSpec = FixtureSpec {
@@ -225,6 +227,42 @@ fn global_count_star_without_group_by_yields_zero_for_empty_input() {
     );
     assert_eq!(names(&result), ["count(*)"]);
     assert_eq!(i64s(&result, 0), [0]);
+}
+
+#[test]
+fn sum_decimal_on_empty_input_yields_typed_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "amount",
+        DataType::Decimal128(12, 2),
+        false,
+    )]));
+    let batch = RecordBatch::new_empty(schema.clone());
+    let table_dir = dir.path().join("payments");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = std::fs::File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+
+    let result = run(
+        "SELECT SUM(amount) FROM payments",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["sum(amount)"]);
+    assert_eq!(
+        result.schema_ref().field(0).data_type(),
+        &DataType::Decimal128(38, 2)
+    );
+    let column = result
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(column.len(), 1);
+    assert!(column.is_null(0));
 }
 
 #[test]

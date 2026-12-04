@@ -47,6 +47,7 @@ pub enum CatalogConfig {
 }
 
 impl CatalogConfig {
+    #[allow(clippy::result_large_err)]
     pub fn from_env() -> Result<Self, PylonError> {
         match (
             std::env::var("PYLON_ICEBERG_DB"),
@@ -63,6 +64,7 @@ impl CatalogConfig {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn table_format(&self, data_dir: &Path) -> Result<Box<dyn TableFormat>, PylonError> {
         match self {
             Self::ParquetDir => Ok(Box::new(ParquetDirFormat::new(data_dir))),
@@ -80,6 +82,7 @@ impl CatalogConfig {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn catalog_runtime() -> Result<&'static tokio::runtime::Runtime, PylonError> {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     Ok(RUNTIME.get_or_init(|| {
@@ -102,10 +105,12 @@ impl PylonError {
 }
 
 /// 执行一条查询。`data_dir` 下的每个子目录是一张 Parquet 目录表（M1/T1 fixture 形态）。
+#[allow(clippy::result_large_err)]
 pub fn run_query(sql: &str, data_dir: &Path) -> Result<QueryResult, PylonError> {
     run_query_with(sql, data_dir, &PipelineDriver::default())
 }
 
+#[allow(clippy::result_large_err)]
 pub fn run_query_with(
     sql: &str,
     data_dir: &Path,

@@ -8,7 +8,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use iceberg::Catalog;
 use iceberg::io::FileIO;
@@ -191,6 +191,94 @@ pub async fn create_iceberg_partitioned_table(
         writer.write(batch).await?;
         data_files.extend(writer.close().await?);
     }
+
+    let transaction = Transaction::new(&created);
+    let transaction = transaction
+        .fast_append()
+        .add_data_files(data_files)
+        .apply(transaction)?;
+    transaction.commit(format.test_catalog()).await?;
+    Ok(format)
+}
+
+/// 建一张含 Decimal 字段的 Iceberg 表，验证类型硬化在 Iceberg 路径生效。
+pub async fn create_iceberg_decimal_table(
+    root: &Path,
+    table: &str,
+) -> Result<crate::IcebergFormat, Box<dyn std::error::Error>> {
+    let format =
+        crate::IcebergFormat::new_local_sqlite(root.join("catalog.db"), root.join("warehouse"))
+            .await?;
+    format
+        .test_catalog()
+        .create_namespace(format.test_namespace(), HashMap::new())
+        .await?;
+
+    let schema = IcebergSchema::builder()
+        .with_schema_id(1)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::required(
+                2,
+                "amount",
+                Type::Primitive(PrimitiveType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                }),
+            )
+            .into(),
+        ])
+        .build()?;
+    let created = format
+        .test_catalog()
+        .create_table(
+            format.test_namespace(),
+            iceberg::TableCreation::builder()
+                .name(table.to_string())
+                .schema(schema.clone())
+                .build(),
+        )
+        .await?;
+
+    let arrow_schema = SchemaRef::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+            parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(),
+            "1".to_string(),
+        )])),
+        Field::new("amount", DataType::Decimal128(12, 2), false).with_metadata(HashMap::from([(
+            parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(),
+            "2".to_string(),
+        )])),
+    ]));
+    let location = DefaultLocationGenerator::with_data_location(format!(
+        "{}/data",
+        created.metadata().location()
+    ));
+    let file_name = DefaultFileNameGenerator::new(table.to_string(), None, DataFileFormat::Parquet);
+    let writer_builder =
+        DataFileWriterBuilder::new(RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(
+                parquet::file::properties::WriterProperties::builder().build(),
+                Arc::new(schema),
+            ),
+            FileIO::new_with_fs(),
+            location,
+            file_name,
+        ));
+
+    let batch = RecordBatch::try_new(
+        arrow_schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(
+                Decimal128Array::from(vec![100_i128, 250_i128, 5_i128])
+                    .with_precision_and_scale(12, 2)?,
+            ),
+        ],
+    )?;
+    let mut writer = writer_builder.build(None).await?;
+    writer.write(batch).await?;
+    let data_files = writer.close().await?;
 
     let transaction = Transaction::new(&created);
     let transaction = transaction

@@ -40,9 +40,15 @@ fn main() -> ExitCode {
         };
     }
     if cli.explain {
-        let format = match pylon::CatalogConfig::from_env()
-            .and_then(|config| config.table_format(&cli.data_dir))
-        {
+        let config = match pylon::CatalogConfig::from_env() {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("{}", err.render(&cli.sql));
+                return ExitCode::from(1);
+            }
+        };
+        #[allow(clippy::result_large_err)]
+        let format = match config.table_format(&cli.data_dir) {
             Ok(format) => format,
             Err(err) => {
                 eprintln!("{}", err.render(&cli.sql));
@@ -104,9 +110,15 @@ fn main() -> ExitCode {
 }
 
 fn execute_metadata_cli(cli: &Cli) -> ExitCode {
-    let format = match pylon::CatalogConfig::from_env()
-        .and_then(|config| config.table_format(&cli.data_dir))
-    {
+    let config = match pylon::CatalogConfig::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{}", err.render(&cli.sql));
+            return ExitCode::from(1);
+        }
+    };
+    #[allow(clippy::result_large_err)]
+    let format = match config.table_format(&cli.data_dir) {
         Ok(format) => format,
         Err(err) => {
             eprintln!("{}", err.render(&cli.sql));
@@ -115,7 +127,6 @@ fn execute_metadata_cli(cli: &Cli) -> ExitCode {
     };
     let result = pylon_plan::plan_metadata(&cli.sql, format.as_ref())
         .and_then(|plan| pylon_plan::execute_metadata(plan, format.as_ref()))
-        .map_err(pylon_plan::PlanError::from)
         .map_err(pylon::PylonError::from);
     match result {
         Ok(result) => match pylon::output::render_table(&result.schema, &result.batches) {
