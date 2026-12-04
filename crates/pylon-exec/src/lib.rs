@@ -26,9 +26,10 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use arrow::array::Int64Array;
 use arrow::array::RecordBatch;
 use async_channel::Receiver;
-use pylon_plan::{Operator, Pipeline};
+use pylon_plan::{AggregateSpec, Operator, Pipeline};
 
 use pipeline::Sink;
 
@@ -197,8 +198,23 @@ impl PipelineDriver {
         {
             return Err(err);
         }
-        Ok(sink.take_morsels())
+        let morsels = sink.take_morsels();
+        if let Some(aggregate) = &pipeline.aggregate {
+            return aggregate_count_star(morsels, aggregate);
+        }
+        Ok(morsels)
     }
+}
+
+fn aggregate_count_star(
+    morsels: Vec<RecordBatch>,
+    aggregate: &AggregateSpec,
+) -> Result<Vec<RecordBatch>, ExecError> {
+    let count: i64 = morsels.iter().map(|batch| batch.num_rows() as i64).sum();
+    let count_column = Arc::new(Int64Array::from(vec![count]));
+    let batch = RecordBatch::try_new(aggregate.schema.clone(), vec![count_column])
+        .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))?;
+    Ok(vec![batch])
 }
 
 /// 计算线程主循环：认领 Morsel → 依次过算子 → 推入 Sink。全程同步，无 await。

@@ -125,5 +125,20 @@ pub fn physical(pipeline: &Pipeline) -> String {
     if let Some(n) = pipeline.limit {
         out.push_str(&format!("  Limit {n}\n"));
     }
+    if let Some(aggregate) = &pipeline.aggregate {
+        let keys = aggregate
+            .keys
+            .iter()
+            .map(|key| key.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let aggs = aggregate
+            .aggs
+            .iter()
+            .map(|agg| agg.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("  Aggregate keys=[{keys}] aggs=[{aggs}]\n"));
+    }
     out
 }

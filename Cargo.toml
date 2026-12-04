@@ -28,9 +28,12 @@ arrow-buffer = "58.4"
 parquet = { version = "58.4", features = ["async"] }
 
 nom = "8"
+iceberg = "=0.10.0"
+iceberg-catalog-sql = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "fs"] }
 futures-util = { version = "0.3", features = ["alloc", "std"] }
 async-channel = "2.5"
 clap = { version = "4", features = ["derive", "env"] }
 thiserror = "2"
+sqlx = { version = "0.8", default-features = false, features = ["any", "sqlite", "runtime-tokio", "tls-rustls"] }
 tempfile = "3"

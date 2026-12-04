@@ -14,6 +14,7 @@
 //! 当前唯一实现：[`ParquetDirFormat`]，读取本地 Parquet 目录（M1/T1 临时 fixture，
 //! T5 由 Iceberg adapter 取代）。
 
+pub mod iceberg_adapter;
 pub mod parquet_dir;
 #[doc(hidden)]
 pub mod testing;
@@ -24,8 +25,10 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
+use iceberg::Error;
 use pylon_expr::Scalar;
 
+pub use iceberg_adapter::IcebergFormat;
 pub use parquet_dir::ParquetDirFormat;
 
 /// 可下推的简单比较谓词（`列 op 标量`）。复合谓词由 planner 拆为多个的合取。
@@ -97,6 +100,13 @@ pub trait TableFormat: Send + Sync {
         projection: Option<&[usize]>,
         filters: &[ScanPredicate],
     ) -> Result<ScanPlan, TableError>;
+
+    /// 列出格式内当前可访问的表，按名称升序返回。
+    fn list_tables(&self) -> Result<Vec<String>, TableError> {
+        Err(TableError::Unsupported(
+            "SHOW TABLES is not supported by this table format".to_string(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -136,6 +146,10 @@ pub enum TableError {
         path: std::path::PathBuf,
         message: String,
     },
+    #[error("iceberg error: {0}")]
+    Iceberg(#[from] Error),
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 /// 把调用方给出的投影归一为升序去重的列索引；`None` 展开为全列。越界报错。

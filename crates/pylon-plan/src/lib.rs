@@ -17,12 +17,14 @@ mod rules;
 
 use std::sync::Arc;
 
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::array::{BooleanArray, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use pylon_expr::Expr;
+use pylon_sql::AggFunc;
 use pylon_sql::{Ident, Span, Statement, SyntaxError, render_at};
 use pylon_table::{ScanPlan, TableError, TableFormat, normalize_projection};
 
-use logical::LogicalPlan;
+use logical::{AggExpr, LogicalPlan};
 
 /// 物理计划：一条线性 Push Pipeline。执行器（pylon-exec）直接消费。
 #[derive(Debug)]
@@ -34,6 +36,32 @@ pub struct Pipeline {
     pub ops: Vec<Operator>,
     pub output_schema: SchemaRef,
     pub limit: Option<u64>,
+    /// 全局聚合 barrier：为空表示普通线性流水线。
+    pub aggregate: Option<AggregateSpec>,
+}
+
+/// 物理聚合描述：先按可求值键分组，再执行聚合函数；输出 schema 为 keys + aggs。
+#[derive(Debug, Clone)]
+pub struct AggregateSpec {
+    pub keys: Vec<Expr>,
+    pub aggs: Vec<AggExpr>,
+    pub schema: SchemaRef,
+}
+
+/// 元数据查询计划：`SHOW TABLES` / `DESCRIBE` 直接查询 TableFormat catalog。
+#[derive(Debug)]
+pub enum MetadataPlan {
+    /// `SHOW TABLES`
+    ShowTables(Span),
+    /// `DESCRIBE <table>`
+    Describe { table: Ident, span: Span },
+}
+
+/// 元数据查询结果：与普通查询一样渲染为 Arrow 表格。
+#[derive(Debug)]
+pub struct QueryResult {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
 }
 
 /// Pipeline 中的算子，按数据流向排列。
@@ -91,10 +119,21 @@ impl PlanError {
     }
 }
 
-/// 计划一条查询：解析 → 绑定 → 优化 → 物理 lowering。
+/// 计划一条语句：查询走绑定与物理 lowering；元数据语句产出独立计划。
 pub fn plan(sql: &str, format: &dyn TableFormat) -> Result<Pipeline, PlanError> {
-    let (_, after) = lower_and_optimize(sql, format)?;
-    physical(&after, format)
+    match plan_statement(sql, format)? {
+        PlannedStatement {
+            kind: PlannedStatementKind::Query(query),
+            ..
+        } => Ok(physical(
+            &lower_and_optimize_query(query, format)?.1,
+            format,
+        )?),
+        PlannedStatement {
+            kind: PlannedStatementKind::Metadata(plan),
+            ..
+        } => Err(metadata_unsupported(&plan)),
+    }
 }
 
 /// 计划一条查询并保留两级逻辑计划与物理化结果（`--explain` 用）。
@@ -102,12 +141,149 @@ pub fn plan(sql: &str, format: &dyn TableFormat) -> Result<Pipeline, PlanError> 
 /// 与 [`plan`] 不同：物理化失败（如聚合在 T4 前无算子）不整体报错——explain 的
 /// 价值恰在于此，能单独展示逻辑计划与优化效果。
 pub fn plan_explain(sql: &str, format: &dyn TableFormat) -> Result<ExplainPlan, PlanError> {
-    let (before, after) = lower_and_optimize(sql, format)?;
-    let pipeline = physical(&after, format);
-    Ok(ExplainPlan {
-        logical_before: before,
-        logical_after: after,
-        pipeline,
+    let planned = plan_statement(sql, format)?;
+    match planned {
+        PlannedStatement {
+            kind: PlannedStatementKind::Metadata(plan),
+            ..
+        } => Err(metadata_unsupported(&plan)),
+        PlannedStatement {
+            kind: PlannedStatementKind::Query(query),
+            ..
+        } => {
+            let (before, after) = lower_and_optimize_query(query, format)?;
+            let pipeline = physical(&after, format);
+            Ok(ExplainPlan {
+                logical_before: before,
+                logical_after: after,
+                pipeline,
+            })
+        }
+    }
+}
+
+struct PlannedStatement {
+    kind: PlannedStatementKind,
+}
+
+enum PlannedStatementKind {
+    Query(Box<pylon_sql::Query>),
+    Metadata(MetadataPlan),
+}
+
+fn metadata_unsupported(plan: &MetadataPlan) -> PlanError {
+    match plan {
+        MetadataPlan::ShowTables(span) => PlanError::Unsupported {
+            span: *span,
+            what: "SHOW TABLES",
+        },
+        MetadataPlan::Describe { span, .. } => PlanError::Unsupported {
+            span: *span,
+            what: "DESCRIBE",
+        },
+    }
+}
+
+fn plan_statement(sql: &str, _format: &dyn TableFormat) -> Result<PlannedStatement, PlanError> {
+    match pylon_sql::parse(sql)? {
+        Statement::ShowTables(span) => Ok(PlannedStatement {
+            kind: PlannedStatementKind::Metadata(MetadataPlan::ShowTables(span)),
+        }),
+        Statement::Describe { table } => Ok(PlannedStatement {
+            kind: PlannedStatementKind::Metadata(MetadataPlan::Describe {
+                span: table.span,
+                table,
+            }),
+        }),
+        Statement::Query(query) => Ok(PlannedStatement {
+            kind: PlannedStatementKind::Query(query),
+        }),
+    }
+}
+
+pub fn plan_metadata(sql: &str, format: &dyn TableFormat) -> Result<MetadataPlan, PlanError> {
+    match plan_statement(sql, format)? {
+        PlannedStatement {
+            kind: PlannedStatementKind::Metadata(plan),
+            ..
+        } => Ok(plan),
+        PlannedStatement {
+            kind: PlannedStatementKind::Query(_),
+            ..
+        } => Err(PlanError::Internal(
+            "query passed to metadata planner".into(),
+        )),
+    }
+}
+
+pub fn execute_metadata(
+    plan: MetadataPlan,
+    format: &dyn TableFormat,
+) -> Result<QueryResult, PlanError> {
+    match plan {
+        MetadataPlan::ShowTables(_) => show_tables(format),
+        MetadataPlan::Describe { table, .. } => describe_table(format, &table),
+    }
+}
+
+fn show_tables(format: &dyn TableFormat) -> Result<QueryResult, PlanError> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "table",
+        DataType::Utf8,
+        false,
+    )]));
+    let tables = StringArray::from(format.list_tables()?);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(tables)])
+        .map_err(|error| PlanError::Internal(error.to_string()))?;
+    Ok(QueryResult {
+        schema,
+        batches: vec![batch],
+    })
+}
+
+fn describe_table(format: &dyn TableFormat, table: &Ident) -> Result<QueryResult, PlanError> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("column_name", DataType::Utf8, false),
+        Field::new("data_type", DataType::Utf8, false),
+        Field::new("nullable", DataType::Boolean, false),
+    ]));
+    let arrow_schema = format
+        .table_schema(&table.name)
+        .map_err(|error| match error {
+            TableError::TableNotFound(_) => PlanError::TableNotFound {
+                ident: table.clone(),
+            },
+            other => PlanError::Table(other),
+        })?;
+    let names = StringArray::from(
+        arrow_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>(),
+    );
+    let types = StringArray::from(
+        arrow_schema
+            .fields()
+            .iter()
+            .map(|field| field.data_type().to_string())
+            .collect::<Vec<_>>(),
+    );
+    let nullables = BooleanArray::from(
+        arrow_schema
+            .fields()
+            .iter()
+            .map(|field| field.is_nullable())
+            .collect::<Vec<_>>(),
+    );
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(names), Arc::new(types), Arc::new(nullables)],
+    )
+    .map_err(|error| PlanError::Internal(error.to_string()))?;
+    Ok(QueryResult {
+        schema,
+        batches: vec![batch],
     })
 }
 
@@ -120,27 +296,11 @@ pub struct ExplainPlan {
     pub pipeline: Result<Pipeline, PlanError>,
 }
 
-/// 解析 → 绑定 → 优化，返回优化前后两级逻辑计划（`plan` 与 `plan_explain` 共用）。
-fn lower_and_optimize(
-    sql: &str,
+/// 绑定并优化已解析查询，返回优化前后两级逻辑计划。
+fn lower_and_optimize_query(
+    query: Box<pylon_sql::Query>,
     format: &dyn TableFormat,
 ) -> Result<(LogicalPlan, LogicalPlan), PlanError> {
-    let query = match pylon_sql::parse(sql)? {
-        Statement::Query(q) => q,
-        Statement::ShowTables(span) => {
-            return Err(PlanError::Unsupported {
-                span,
-                what: "SHOW TABLES",
-            });
-        }
-        Statement::Describe { table } => {
-            return Err(PlanError::Unsupported {
-                span: table.span,
-                what: "DESCRIBE",
-            });
-        }
-    };
-
     let table = &query.from;
     let table_schema = format.table_schema(&table.name).map_err(|e| match e {
         TableError::TableNotFound(_) => PlanError::TableNotFound {
@@ -154,9 +314,11 @@ fn lower_and_optimize(
     Ok((before, after))
 }
 
-/// 物理 lowering：线性树 → Pipeline。遇到 Aggregate/Sort 即拒绝（T4 前无对应算子）。
+/// 物理 lowering：线性树 → Pipeline。全局 `COUNT(*)` 已接入；GROUP BY、聚合表达式
+/// 与 Sort 仍显式拒绝。
 fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, PlanError> {
     let mut limit = None;
+    let mut aggregate = None;
     let mut project: Option<(Vec<Expr>, SchemaRef)> = None;
     let mut filters: Vec<Expr> = Vec::new();
     let mut node = plan;
@@ -181,19 +343,26 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                 node = input;
             }
             LogicalPlan::Aggregate {
+                keys,
+                aggs,
+                schema,
                 span,
                 distinct,
-                aggs,
+                input,
                 ..
             } => {
-                let what = if *distinct {
-                    "DISTINCT"
-                } else if !aggs.is_empty() {
-                    "aggregate functions"
-                } else {
-                    "GROUP BY"
-                };
-                return Err(PlanError::Unsupported { span: *span, what });
+                if *distinct {
+                    return Err(PlanError::Unsupported {
+                        span: *span,
+                        what: "DISTINCT",
+                    });
+                }
+                aggregate = Some(AggregateSpec {
+                    keys: keys.iter().map(|key| key.expr.clone()).collect(),
+                    aggs: aggs.clone(),
+                    schema: schema.clone(),
+                });
+                node = input;
             }
             LogicalPlan::Sort { span, .. } => {
                 return Err(PlanError::Unsupported {
@@ -205,26 +374,55 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
         }
     }
 
+    let LogicalPlan::Scan { .. } = node else {
+        return Err(PlanError::Internal("physical lowering 丢失 Scan".into()));
+    };
+    physical_scan(node, limit, aggregate, project, filters, format)
+}
+
+fn physical_scan(
+    plan: &LogicalPlan,
+    limit: Option<u64>,
+    aggregate: Option<AggregateSpec>,
+    project: Option<(Vec<Expr>, SchemaRef)>,
+    filters: Vec<Expr>,
+    format: &dyn TableFormat,
+) -> Result<Pipeline, PlanError> {
     let LogicalPlan::Scan {
         table,
         columns,
         table_schema,
         filters: pushed,
         ..
-    } = node
+    } = plan
     else {
         return Err(PlanError::Internal("physical lowering 丢失 Scan".into()));
     };
+    let aggregate_span = plan
+        .input()
+        .and_then(|input| match input.as_ref() {
+            LogicalPlan::Aggregate { span, .. } => Some(span),
+            _ => None,
+        })
+        .copied()
+        .unwrap_or_else(|| Span::new(0, 0));
 
-    let pruned = normalize_projection(table, Some(columns), table_schema.fields().len())
+    let projection = aggregate
+        .is_none()
+        .then(|| normalize_projection(table, Some(columns), table_schema.fields().len()))
+        .transpose()
         .map_err(PlanError::Table)?;
-    let scan = format.scan(table, Some(&pruned), pushed)?;
-    if scan.projection != pruned {
+    let scan = match &projection {
+        Some(pruned) => format.scan(table, Some(pruned), pushed)?,
+        None => format.scan(table, None, pushed)?,
+    };
+    let expected_projection = projection.as_deref().unwrap_or(&scan.projection);
+    if scan.projection != expected_projection {
         return Err(PlanError::Internal(format!(
             "TableFormat '{}' returned projection {:?}, expected {:?}",
             format.name(),
             scan.projection,
-            pruned
+            expected_projection
         )));
     }
     let scan_schema = Arc::new(
@@ -238,10 +436,8 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
         .map(|predicate| Operator::Filter { predicate })
         .collect();
 
-    let output_schema = match project {
+    let output_schema = match &project {
         Some((exprs, schema)) => {
-            // 恒等投影（列引用按序取全部 scan 列）不生成算子，输出即 scan schema
-            // （列名归一到表 schema 的大小写）
             let identity = exprs.len() == scan_schema.fields().len()
                 && exprs
                     .iter()
@@ -249,10 +445,10 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                     .all(|(i, e)| matches!(e, Expr::Column { index, .. } if *index == i));
             if !identity {
                 ops.push(Operator::Project {
-                    exprs,
+                    exprs: exprs.clone(),
                     schema: schema.clone(),
                 });
-                schema
+                schema.clone()
             } else {
                 scan_schema.clone()
             }
@@ -260,13 +456,47 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
         None => scan_schema.clone(),
     };
 
+    if let Some(aggregate) = &aggregate {
+        let projection_matches = project.as_ref().is_none_or(|(exprs, _)| {
+            exprs.len() == aggregate.schema.fields().len()
+                && exprs.iter().enumerate().all(|(index, expr)| {
+                    matches!(expr, Expr::Column { index: column_index, .. } if *column_index == index)
+                })
+        });
+        if !aggregate.keys.is_empty() {
+            return Err(PlanError::Unsupported {
+                span: aggregate_span,
+                what: "GROUP BY",
+            });
+        }
+        if !projection_matches {
+            return Err(PlanError::Unsupported {
+                span: aggregate_span,
+                what: "aggregate expressions",
+            });
+        }
+        if !aggregate
+            .aggs
+            .iter()
+            .all(|agg| agg.func == AggFunc::Count && agg.arg.is_none())
+        {
+            return Err(PlanError::Unsupported {
+                span: aggregate_span,
+                what: "non-COUNT aggregate functions",
+            });
+        }
+    }
+
     Ok(Pipeline {
         table: table.clone(),
         scan,
         scan_schema,
         ops,
-        output_schema,
+        output_schema: aggregate
+            .as_ref()
+            .map_or(output_schema, |aggregate| aggregate.schema.clone()),
         limit,
+        aggregate,
     })
 }
 

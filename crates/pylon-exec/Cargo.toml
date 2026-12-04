@@ -16,4 +16,5 @@ async-channel = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+parquet = { workspace = true }
 tempfile = { workspace = true }

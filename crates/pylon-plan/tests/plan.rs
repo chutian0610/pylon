@@ -3,9 +3,12 @@
 
 use std::sync::Arc;
 
+use arrow::array::AsArray;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use pylon_plan::{Operator, PlanError, plan, plan_explain, render};
-use pylon_sql::Span;
+use pylon_plan::{
+    Operator, PlanError, execute_metadata, plan, plan_explain, plan_metadata, render,
+};
+use pylon_sql::{AggFunc, Span};
 use pylon_table::testing::{FixtureSpec, write_fixture_table};
 use pylon_table::{ParquetDirFormat, ScanPlan, TableError, TableFormat};
 
@@ -347,15 +350,19 @@ fn empty_table_error_passes_through_without_position() {
     );
 }
 
-// ---- 语法已解析、执行未跟上（T4 前的物理化拒绝）----
-
 #[test]
-fn aggregate_projection_is_not_planned_yet() {
+fn aggregate_projection_is_planned() {
     let (_dir, format) = fixture();
-    let err = plan("SELECT COUNT(*) FROM t", &format).unwrap_err();
+    let pipeline = plan("SELECT COUNT(*) FROM t", &format).unwrap();
     assert!(
-        matches!(&err, PlanError::Unsupported { span, what } if *span == Span::new(7, 15) && *what == "aggregate functions"),
-        "{err:?}"
+        matches!(
+            &pipeline.aggregate,
+            Some(spec) if spec.keys.is_empty()
+                && spec.aggs.len() == 1
+                && spec.aggs[0].func == AggFunc::Count
+                && spec.aggs[0].arg.is_none()
+        ),
+        "{pipeline:?}"
     );
 }
 
@@ -382,19 +389,24 @@ fn group_order_distinct_are_not_planned_yet() {
 }
 
 #[test]
-fn show_tables_and_describe_are_not_planned_yet() {
+fn show_tables_and_describe_execute_metadata() {
     let (_dir, format) = fixture();
-    let err = plan("SHOW TABLES", &format).unwrap_err();
-    assert!(
-        matches!(&err, PlanError::Unsupported { span, what } if *span == Span::new(0, 11) && *what == "SHOW TABLES"),
-        "{err:?}"
-    );
+    let result = execute_metadata(plan_metadata("SHOW TABLES", &format).unwrap(), &format).unwrap();
+    assert_eq!(names(&result.schema), ["table"]);
+    let batch = &result.batches[0];
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch.column(0).as_string::<i32>().value(0), "t");
 
-    let err = plan("DESCRIBE t", &format).unwrap_err();
-    assert!(
-        matches!(&err, PlanError::Unsupported { what, .. } if *what == "DESCRIBE"),
-        "{err:?}"
+    let result = execute_metadata(plan_metadata("DESCRIBE t", &format).unwrap(), &format).unwrap();
+    assert_eq!(
+        names(&result.schema),
+        ["column_name", "data_type", "nullable"]
     );
+    let batch = &result.batches[0];
+    let names_column = batch.column(0).as_string::<i32>();
+    let types = batch.column(1).as_string::<i32>();
+    assert_eq!(names_column.value(0), "a");
+    assert_eq!(types.value(0), "Int64");
 }
 
 /// 聚合查询的逻辑计划完整可解释（物理拒绝不影响 --explain 逻辑部分）。
@@ -410,12 +422,12 @@ fn aggregate_logical_plan_is_explainable() {
     );
     assert!(text.contains("Filter (a > 0)"), "{text}");
     assert!(text.contains("Scan t [a, b] pushed=[a > 0]"), "{text}");
-    // 物理化拒绝但带聚合位置（--explain 仍可用）
+    // GROUP BY 优先被物理化拒绝，且带聚合位置
     let err = e.pipeline.unwrap_err();
     assert!(matches!(
         err,
         PlanError::Unsupported {
-            what: "aggregate functions",
+            what: "GROUP BY",
             ..
         }
     ));
@@ -423,7 +435,7 @@ fn aggregate_logical_plan_is_explainable() {
     assert!(matches!(
         err,
         PlanError::Unsupported {
-            what: "aggregate functions",
+            what: "GROUP BY",
             ..
         }
     ));

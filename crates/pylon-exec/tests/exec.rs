@@ -193,6 +193,39 @@ fn many_threads_with_small_limit_terminate_promptly() {
     );
 }
 
+#[test]
+fn global_count_star_aggregates_across_morsels() {
+    let (_dir, format) = fixture();
+    let result = run(
+        "SELECT COUNT(*) FROM t",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [SPEC.total_rows() as i64]);
+}
+
+#[test]
+fn global_count_star_without_group_by_yields_zero_for_empty_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = pylon_table::testing::fixture_schema();
+    let batch = RecordBatch::new_empty(schema.clone());
+    let table_dir = dir.path().join("empty");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = std::fs::File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    let result = run(
+        "SELECT COUNT(*) FROM empty",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [0]);
+}
+
 fn pipeline_for(sql: &str, format: &ParquetDirFormat) -> Pipeline {
     plan(sql, format).unwrap()
 }
