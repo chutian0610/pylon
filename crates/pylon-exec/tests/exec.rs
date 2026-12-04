@@ -9,6 +9,7 @@ use pylon_exec::{ExecError, PipelineDriver};
 use pylon_plan::{Operator, Pipeline, plan};
 use pylon_table::ParquetDirFormat;
 use pylon_table::testing::{FixtureSpec, expected_rows, fixture_row, write_fixture_table};
+use std::collections::HashMap;
 
 // 3 个文件 × 2500 行：跨文件、跨 row group（每 1024 行一个）、跨 morsel 边界
 const SPEC: FixtureSpec = FixtureSpec {
@@ -191,6 +192,184 @@ fn many_threads_with_small_limit_terminate_promptly() {
         run("SELECT a FROM t LIMIT 1", &format, &driver).num_rows(),
         1
     );
+}
+
+#[test]
+fn global_count_star_aggregates_across_morsels() {
+    let (_dir, format) = fixture();
+    let result = run(
+        "SELECT COUNT(*) FROM t",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [SPEC.total_rows() as i64]);
+}
+
+#[test]
+fn global_count_star_without_group_by_yields_zero_for_empty_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = pylon_table::testing::fixture_schema();
+    let batch = RecordBatch::new_empty(schema.clone());
+    let table_dir = dir.path().join("empty");
+    std::fs::create_dir(&table_dir).unwrap();
+    let file = std::fs::File::create(table_dir.join("part-00.parquet")).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    let result = run(
+        "SELECT COUNT(*) FROM empty",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [0]);
+}
+
+#[test]
+fn group_by_aggregates_match_expected_counts_and_extrema() {
+    let (_dir, format) = fixture();
+    let result = run(
+        "SELECT b, COUNT(*), MIN(c), MAX(c) FROM t GROUP BY b",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["b", "count(*)", "min(c)", "max(c)"]);
+    assert_eq!(result.num_rows(), 6430);
+
+    let key = result.column(0).as_string::<i32>();
+    let counts = i64s(&result, 1);
+    let min_c = result
+        .column(2)
+        .as_primitive::<Float64Type>()
+        .values()
+        .to_vec();
+    let max_c = result
+        .column(3)
+        .as_primitive::<Float64Type>()
+        .values()
+        .to_vec();
+    for row in 0..result.num_rows() {
+        let value = if key.is_null(row) {
+            None
+        } else {
+            Some(key.value(row).to_string())
+        };
+        let matching: Vec<_> = expected_rows(SPEC)
+            .into_iter()
+            .filter(|r| r.b == value)
+            .collect();
+        assert_eq!(counts[row], matching.len() as i64);
+        assert_eq!(
+            min_c[row],
+            matching.iter().map(|r| r.c).fold(f64::INFINITY, f64::min)
+        );
+        assert_eq!(
+            max_c[row],
+            matching
+                .iter()
+                .map(|r| r.c)
+                .fold(f64::NEG_INFINITY, f64::max)
+        );
+    }
+}
+
+#[test]
+fn aggregate_expressions_sum_across_group() {
+    let (_dir, format) = fixture();
+    let result = run(
+        "SELECT b, COUNT(*), SUM(a * 2) FROM t GROUP BY b",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["b", "count(*)", "sum(a * 2)"]);
+
+    let mut expected: HashMap<Option<String>, (i64, i64)> = HashMap::new();
+    for row in expected_rows(SPEC) {
+        let entry = expected.entry(row.b).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += row.a * 2;
+    }
+    let key = result.column(0).as_string::<i32>();
+    let counts = i64s(&result, 1);
+    let sums = i64s(&result, 2);
+    for row in 0..result.num_rows() {
+        let value = if key.is_null(row) {
+            None
+        } else {
+            Some(key.value(row).to_string())
+        };
+        let want = expected[&value];
+        assert_eq!((counts[row], sums[row]), want);
+    }
+}
+
+#[test]
+fn distinct_reduces_all_output_columns() {
+    let (_dir, format) = fixture();
+    let result = run(
+        "SELECT DISTINCT a FROM t",
+        &format,
+        &PipelineDriver::default(),
+    );
+    let mut got = i64s(&result, 0);
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got.len(), result.num_rows());
+    let mut want: Vec<i64> = expected_rows(SPEC).into_iter().map(|r| r.a).collect();
+    want.sort_unstable();
+    want.dedup();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn order_by_sorts_and_top_n_limits() {
+    let (_dir, format) = fixture();
+    let result = run(
+        "SELECT a FROM t ORDER BY a DESC LIMIT 5",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [22490, 22487, 22484, 22481, 22478]);
+
+    let result = run(
+        "SELECT a FROM t ORDER BY a ASC",
+        &format,
+        &PipelineDriver::default(),
+    );
+    let mut want: Vec<i64> = expected_rows(SPEC).into_iter().map(|r| r.a).collect();
+    want.sort_unstable();
+    assert_eq!(i64s(&result, 0), want);
+}
+
+#[test]
+fn sort_selects_top_n_across_all_input_rows() {
+    let (_dir, format) = fixture();
+    let driver = PipelineDriver {
+        compute_threads: 1,
+        io_threads: 1,
+        morsel_rows: 1024,
+        queue_depth: 1,
+        ..PipelineDriver::default()
+    };
+    let result = run("SELECT a FROM t ORDER BY a DESC LIMIT 5", &format, &driver);
+    assert_eq!(i64s(&result, 0), [22490, 22487, 22484, 22481, 22478]);
+}
+
+#[test]
+fn full_scan_with_sort_has_every_input_row_before_limit() {
+    let (_dir, format) = fixture();
+    let driver = PipelineDriver {
+        compute_threads: 1,
+        io_threads: 1,
+        morsel_rows: 1024,
+        queue_depth: 1,
+        ..PipelineDriver::default()
+    };
+    let pipeline = plan("SELECT a FROM t ORDER BY a ASC", &format).unwrap();
+    let batches = driver.run(&pipeline).unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 7500);
 }
 
 fn pipeline_for(sql: &str, format: &ParquetDirFormat) -> Pipeline {

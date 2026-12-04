@@ -20,15 +20,24 @@
 mod pipeline;
 mod source;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use arrow::array::ArrayRef;
 use arrow::array::RecordBatch;
+use arrow::compute::concat;
+use arrow::compute::concat_batches;
+use arrow::compute::lexsort_to_indices;
+use arrow::compute::take_record_batch;
+use arrow::datatypes::SchemaRef;
+use arrow::row::{RowConverter, SortField};
 use async_channel::Receiver;
-use pylon_plan::{Operator, Pipeline};
+use pylon_plan::{AggExpr, Operator, Pipeline};
+use pylon_sql::{AggFunc, Direction};
 
 use pipeline::Sink;
 
@@ -85,6 +94,477 @@ fn record_failure(failure: &Failure, stop: &AtomicBool, err: ExecError) {
     stop.store(true, Ordering::Release);
 }
 
+#[derive(Clone)]
+pub(crate) struct State {
+    aggregate: Option<Arc<HashAggregateState>>,
+}
+
+impl State {
+    pub(crate) fn new(pipeline: &Pipeline) -> Self {
+        Self {
+            aggregate: pipeline
+                .aggregate
+                .as_ref()
+                .map(|spec| Arc::new(HashAggregateState::new(spec))),
+        }
+    }
+
+    pub(crate) fn is_barrier(&self) -> bool {
+        self.aggregate.is_some()
+    }
+
+    pub(crate) fn push(&self, morsel: &RecordBatch) -> Result<(), ExecError> {
+        if let Some(aggregate) = &self.aggregate {
+            aggregate.update(morsel)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_aggregate(&self) -> Option<HashAggregateState> {
+        self.aggregate
+            .as_ref()
+            .map(|state| state.snapshot_for_finalize())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, PartialOrd)]
+enum Value {
+    Int(i64),
+    Float(f64),
+    Decimal(i128),
+}
+
+impl Value {
+    fn from_arrow(
+        array: &dyn arrow::array::Array,
+        index: usize,
+        data_type: &arrow::datatypes::DataType,
+    ) -> Option<Self> {
+        if array.is_null(index) {
+            return None;
+        }
+        match data_type {
+            arrow::datatypes::DataType::Int64 => {
+                let array = array.as_any().downcast_ref::<arrow::array::Int64Array>()?;
+                Some(Value::Int(array.value(index)))
+            }
+            arrow::datatypes::DataType::Float64 => {
+                let array = array
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()?;
+                Some(Value::Float(array.value(index)))
+            }
+            arrow::datatypes::DataType::Decimal128(_, _) => {
+                let array = array
+                    .as_any()
+                    .downcast_ref::<arrow::array::Decimal128Array>()?;
+                Some(Value::Decimal(array.value(index)))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AggValue {
+    count: i64,
+    sum_i64: i64,
+    sum_f64: f64,
+    sum_decimal: i128,
+    min_max: Option<Value>,
+}
+
+pub(crate) struct HashAggregateState {
+    arg_types: Vec<arrow::datatypes::DataType>,
+    spec: pylon_plan::AggregateSpec,
+    groups: Mutex<HashMap<Vec<u8>, Vec<AggValue>>>,
+}
+
+fn decode_group_keys(
+    spec: &pylon_plan::AggregateSpec,
+    encoded_keys: &[Vec<u8>],
+) -> Result<Vec<ArrayRef>, ExecError> {
+    if spec.keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let converter = RowConverter::new(
+        spec.keys
+            .iter()
+            .map(|key| SortField::new(key.data_type()))
+            .collect(),
+    )
+    .map_err(|err| ExecError::Operator(format!("Aggregate keys: {err}")))?;
+    let parser = converter.parser();
+    let decoded_rows = encoded_keys
+        .iter()
+        .map(|key| parser.parse(key))
+        .collect::<Vec<_>>();
+    let decoded = converter
+        .convert_rows(decoded_rows)
+        .map_err(|err| ExecError::Operator(format!("Aggregate keys: {err}")))?;
+    Ok(decoded)
+}
+
+fn build_aggregate_arrays(
+    spec: &pylon_plan::AggregateSpec,
+    values: &[Vec<AggValue>],
+) -> Result<Vec<ArrayRef>, ExecError> {
+    spec.aggs
+        .iter()
+        .enumerate()
+        .map(|(agg_index, agg)| {
+            let values = values
+                .iter()
+                .map(|value| &value[agg_index])
+                .collect::<Vec<_>>();
+            build_aggregate_array(agg, &values)
+        })
+        .collect()
+}
+
+fn build_aggregate_array(agg: &AggExpr, values: &[&AggValue]) -> Result<ArrayRef, ExecError> {
+    match agg.func {
+        AggFunc::Count => Ok(Arc::new(arrow::array::Int64Array::from(
+            values.iter().map(|value| value.count).collect::<Vec<_>>(),
+        ))),
+        AggFunc::Sum => match &agg.data_type {
+            arrow::datatypes::DataType::Int64 => Ok(Arc::new(arrow::array::Int64Array::from(
+                values.iter().map(|value| value.sum_i64).collect::<Vec<_>>(),
+            ))),
+            arrow::datatypes::DataType::Float64 => Ok(Arc::new(arrow::array::Float64Array::from(
+                values.iter().map(|value| value.sum_f64).collect::<Vec<_>>(),
+            ))),
+            arrow::datatypes::DataType::Decimal128(precision, scale) => {
+                let array = arrow::array::Decimal128Array::from(
+                    values
+                        .iter()
+                        .map(|value| value.sum_decimal)
+                        .collect::<Vec<_>>(),
+                )
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|err| ExecError::Operator(format!("Aggregate: {err}")))?;
+                Ok(Arc::new(array))
+            }
+            data_type => Err(ExecError::Operator(format!(
+                "Aggregate: unsupported SUM output type {data_type}"
+            ))),
+        },
+        AggFunc::Avg => {
+            let array = arrow::array::Float64Array::from(
+                values
+                    .iter()
+                    .map(|value| {
+                        if value.count == 0 {
+                            f64::NAN
+                        } else {
+                            value.sum_f64 / value.count as f64
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            Ok(Arc::new(array))
+        }
+        AggFunc::Min | AggFunc::Max => {
+            let arg_type = agg
+                .arg
+                .as_ref()
+                .map_or(arrow::datatypes::DataType::Null, |arg| arg.data_type());
+            let int_values = values
+                .iter()
+                .map(|value| match value.min_max {
+                    Some(Value::Int(value)) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let float_values = values
+                .iter()
+                .map(|value| match value.min_max {
+                    Some(Value::Float(value)) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let decimal_values = values
+                .iter()
+                .map(|value| match value.min_max {
+                    Some(Value::Decimal(value)) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let output_type = agg.data_type.clone();
+            match (arg_type, output_type) {
+                (arrow::datatypes::DataType::Int64, arrow::datatypes::DataType::Int64) => {
+                    Ok(Arc::new(arrow::array::Int64Array::from(int_values)))
+                }
+                (arrow::datatypes::DataType::Float64, arrow::datatypes::DataType::Float64) => {
+                    Ok(Arc::new(arrow::array::Float64Array::from(float_values)))
+                }
+                (
+                    arrow::datatypes::DataType::Decimal128(arg_precision, arg_scale),
+                    arrow::datatypes::DataType::Decimal128(precision, scale),
+                ) => {
+                    let raw = decimal_values
+                        .into_iter()
+                        .map(|value| value.unwrap_or(0))
+                        .collect::<Vec<_>>();
+                    let array = arrow::array::Decimal128Array::from(raw)
+                        .with_precision_and_scale(precision, scale)
+                        .map_err(|err| ExecError::Operator(format!("Aggregate: {err}")))?;
+                    let _ = (arg_precision, arg_scale);
+                    Ok(Arc::new(array))
+                }
+                (data_type, output_type) => Err(ExecError::Operator(format!(
+                    "Aggregate: unsupported MIN/MAX input {data_type} to output {output_type}"
+                ))),
+            }
+        }
+    }
+}
+
+fn sort_morsels(
+    morsels: Vec<RecordBatch>,
+    sort: &pylon_plan::SortSpec,
+    schema: SchemaRef,
+) -> Result<Vec<RecordBatch>, ExecError> {
+    let total_rows: usize = morsels.iter().map(|batch| batch.num_rows()).sum();
+    eprintln!("sort rows={total_rows} batches={}", morsels.len());
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let mut columns = Vec::with_capacity(sort.keys.len());
+    for key in &sort.keys {
+        let arrays = morsels
+            .iter()
+            .map(|batch| pylon_expr::eval(&key.expr, batch))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| ExecError::Operator(format!("Sort: {err}")))?;
+        columns.push(
+            concat(&arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>())
+                .map_err(|err| ExecError::Operator(format!("Sort: {err}")))?,
+        );
+    }
+    let sort_columns = columns
+        .iter()
+        .zip(&sort.keys)
+        .map(|(column, key)| arrow::compute::SortColumn {
+            values: column.clone(),
+            options: Some(arrow::compute::SortOptions {
+                descending: key.direction == Direction::Desc,
+                nulls_first: key.direction == Direction::Asc,
+            }),
+        })
+        .collect::<Vec<_>>();
+    let indices = lexsort_to_indices(&sort_columns, None)
+        .map_err(|err| ExecError::Operator(format!("Sort: {err}")))?;
+    let batch = concat_batches(&schema, &morsels)
+        .map_err(|err| ExecError::Operator(format!("Sort: {err}")))?;
+    let sorted = take_record_batch(&batch, &indices)
+        .map_err(|err| ExecError::Operator(format!("Sort: {err}")))?;
+    Ok(vec![sorted])
+}
+
+fn truncate_batches(morsels: Vec<RecordBatch>, limit: u64) -> Vec<RecordBatch> {
+    let mut remaining = limit;
+    let mut out = Vec::new();
+    for morsel in morsels {
+        if remaining == 0 {
+            break;
+        }
+        let keep = remaining.min(morsel.num_rows() as u64) as usize;
+        if keep > 0 {
+            out.push(morsel.slice(0, keep));
+            remaining -= keep as u64;
+        }
+    }
+    out
+}
+
+impl HashAggregateState {
+    fn new(spec: &pylon_plan::AggregateSpec) -> Self {
+        let arg_types = spec
+            .aggs
+            .iter()
+            .map(|agg| {
+                agg.arg
+                    .as_ref()
+                    .map_or(arrow::datatypes::DataType::Null, |arg| arg.data_type())
+            })
+            .collect();
+        Self {
+            arg_types,
+            spec: spec.clone(),
+            groups: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn snapshot_for_finalize(&self) -> HashAggregateState {
+        let groups = self
+            .groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        HashAggregateState {
+            arg_types: self.arg_types.clone(),
+            spec: self.spec.clone(),
+            groups: Mutex::new(groups),
+        }
+    }
+
+    fn update(&self, morsel: &RecordBatch) -> Result<(), ExecError> {
+        if morsel.num_rows() == 0 {
+            return Ok(());
+        }
+        let key_arrays = self
+            .spec
+            .keys
+            .iter()
+            .map(|key| pylon_expr::eval(key, morsel))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| ExecError::Operator(format!("Aggregate key: {err}")))?;
+        if key_arrays.len() != self.spec.keys.len() {
+            return Err(ExecError::Internal(
+                "aggregate key array count does not match group-by keys".into(),
+            ));
+        }
+        if self.spec.keys.len() == 1 && *key_arrays[0].data_type() != self.spec.keys[0].data_type()
+        {
+            return Err(ExecError::Operator(format!(
+                "Aggregate keys: RowConverter column schema mismatch, expected {} got {}",
+                self.spec.keys[0].data_type(),
+                key_arrays[0].data_type()
+            )));
+        }
+        let arg_arrays = self
+            .spec
+            .aggs
+            .iter()
+            .map(|agg| {
+                agg.arg
+                    .as_ref()
+                    .map_or(Ok::<Option<ArrayRef>, pylon_expr::ExprError>(None), |arg| {
+                        pylon_expr::eval(arg, morsel).map(Some)
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| ExecError::Operator(format!("Aggregate arg: {err}")))?;
+        let converter = RowConverter::new(
+            self.spec
+                .keys
+                .iter()
+                .map(|key| SortField::new(key.data_type()))
+                .collect(),
+        )
+        .map_err(|err| ExecError::Operator(format!("Aggregate keys: {err}")))?;
+        let encoded = if self.spec.keys.is_empty() {
+            None
+        } else {
+            Some(
+                converter
+                    .convert_columns(&key_arrays)
+                    .map_err(|err| ExecError::Operator(format!("Aggregate keys: {err}")))?,
+            )
+        };
+
+        let mut encoded_keys = Vec::with_capacity(morsel.num_rows());
+        for row in 0..morsel.num_rows() {
+            let key = encoded
+                .as_ref()
+                .map_or(Vec::new(), |rows| rows.row(row).data().to_vec());
+            encoded_keys.push((key, row));
+        }
+        for (key, row) in encoded_keys {
+            let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
+            let states = groups
+                .entry(key)
+                .or_insert_with(|| vec![AggValue::default(); self.spec.aggs.len()]);
+            for (agg_index, agg) in self.spec.aggs.iter().enumerate() {
+                let state = &mut states[agg_index];
+                match agg.func {
+                    AggFunc::Count => state.count += 1,
+                    AggFunc::Sum | AggFunc::Avg => {
+                        let Some(array) = arg_arrays[agg_index].as_ref() else {
+                            continue;
+                        };
+                        let Some(value) =
+                            Value::from_arrow(array.as_ref(), row, &self.arg_types[agg_index])
+                        else {
+                            continue;
+                        };
+                        match value {
+                            Value::Int(value) => {
+                                state.sum_i64 += value;
+                                state.sum_f64 += value as f64;
+                            }
+                            Value::Float(value) => state.sum_f64 += value,
+                            Value::Decimal(value) => state.sum_decimal += value,
+                        }
+                    }
+                    AggFunc::Min | AggFunc::Max => {
+                        let Some(array) = arg_arrays[agg_index].as_ref() else {
+                            continue;
+                        };
+                        let Some(value) =
+                            Value::from_arrow(array.as_ref(), row, &self.arg_types[agg_index])
+                        else {
+                            continue;
+                        };
+                        state.min_max = Some(match state.min_max.take() {
+                            None => value,
+                            Some(current) => {
+                                let replace = match agg.func {
+                                    AggFunc::Min => value < current,
+                                    _ => value > current,
+                                };
+                                if replace { value } else { current }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(&self) -> Result<Vec<RecordBatch>, ExecError> {
+        let groups = self
+            .groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if groups.is_empty() && self.spec.keys.is_empty() {
+            let arrays = self
+                .spec
+                .aggs
+                .iter()
+                .map(|agg| {
+                    if agg.func == AggFunc::Count {
+                        Arc::new(arrow::array::Int64Array::from(vec![0_i64])) as ArrayRef
+                    } else {
+                        arrow::array::new_null_array(&agg.data_type, 1)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let batch = RecordBatch::try_new(self.spec.schema.clone(), arrays)
+                .map_err(|err| ExecError::Operator(format!("Aggregate: {err}")))?;
+            return Ok(vec![batch]);
+        }
+        let mut keys = Vec::with_capacity(groups.len());
+        let mut values = Vec::with_capacity(groups.len());
+        for (key, mut value) in groups {
+            value.resize_with(self.spec.aggs.len(), AggValue::default);
+            keys.push(key);
+            values.push(value);
+        }
+        let key_arrays = decode_group_keys(&self.spec, &keys)?;
+        let agg_arrays = build_aggregate_arrays(&self.spec, &values)?;
+        let batch = RecordBatch::try_new(
+            self.spec.schema.clone(),
+            key_arrays.into_iter().chain(agg_arrays).collect(),
+        )
+        .map_err(|err| ExecError::Operator(format!("Aggregate: {err}")))?;
+        Ok(vec![batch])
+    }
+}
+
 impl PipelineDriver {
     /// 同步驱动一条 Pipeline，返回结果 Morsel 列表（顺序不保证）。
     ///
@@ -139,16 +619,19 @@ impl PipelineDriver {
 
         // ---- 计算侧：固定数量的专用线程 ----
         let ops: Arc<[Operator]> = pipeline.ops.clone().into();
-        let sink = Arc::new(Sink::new(pipeline.limit));
+        let state = State::new(pipeline);
+        let barrier = state.is_barrier() || pipeline.sort.is_some();
+        let sink = Arc::new(Sink::new(if barrier { None } else { pipeline.limit }));
         let mut workers = Vec::with_capacity(self.compute_threads.max(1));
         for i in 0..self.compute_threads.max(1) {
             let worker = {
                 let rx = rx.clone();
                 let ops = ops.clone();
                 let sink = sink.clone();
+                let state = state.clone();
                 let stop = stop.clone();
                 let failure = failure.clone();
-                move || compute_loop(rx, &ops, &sink, &stop, &failure)
+                move || compute_loop(rx, &ops, &sink, &state, &stop, &failure)
             };
             match thread::Builder::new()
                 .name(format!("pylon-compute-{i}"))
@@ -197,7 +680,25 @@ impl PipelineDriver {
         {
             return Err(err);
         }
-        Ok(sink.take_morsels())
+        let morsels = sink.take_morsels();
+        if let Some(aggregate) = state.take_aggregate() {
+            let mut batches = aggregate.finalize()?;
+            if let Some(sort) = &pipeline.sort {
+                batches = sort_morsels(batches, sort, pipeline.output_schema.clone())?;
+            }
+            if let Some(limit) = pipeline.limit {
+                batches = truncate_batches(batches, limit);
+            }
+            return Ok(batches);
+        }
+        if let Some(sort) = &pipeline.sort {
+            let mut batches = sort_morsels(morsels, sort, pipeline.output_schema.clone())?;
+            if let Some(limit) = pipeline.limit {
+                batches = truncate_batches(batches, limit);
+            }
+            return Ok(batches);
+        }
+        Ok(morsels)
     }
 }
 
@@ -206,6 +707,7 @@ fn compute_loop(
     rx: Receiver<RecordBatch>,
     ops: &[Operator],
     sink: &Sink,
+    state: &State,
     stop: &AtomicBool,
     failure: &Failure,
 ) {
@@ -221,6 +723,10 @@ fn compute_loop(
                     return;
                 }
             }
+        }
+        if let Err(err) = state.push(&morsel) {
+            record_failure(failure, stop, err);
+            return;
         }
         if sink.push(morsel) {
             stop.store(true, Ordering::Release);

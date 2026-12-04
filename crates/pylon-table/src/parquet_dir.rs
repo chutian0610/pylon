@@ -169,4 +169,35 @@ impl TableFormat for ParquetDirFormat {
                 .collect(),
         })
     }
+
+    fn list_tables(&self) -> Result<Vec<String>, TableError> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(source) => {
+                return Err(TableError::Io {
+                    path: self.root.clone(),
+                    source,
+                });
+            }
+        };
+        let mut tables = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| TableError::Io {
+                path: self.root.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            let mut children = std::fs::read_dir(&path).map_err(|source| TableError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if path.is_dir() && children.next().is_some() {
+                if let Some(table) = path.file_name().and_then(|name| name.to_str()) {
+                    tables.push(table.to_string());
+                }
+            }
+        }
+        tables.sort();
+        Ok(tables)
+    }
 }

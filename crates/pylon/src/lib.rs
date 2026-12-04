@@ -5,14 +5,15 @@
 
 pub mod output;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use pylon_exec::ExecError;
 use pylon_exec::PipelineDriver;
 use pylon_plan::PlanError;
-use pylon_table::ParquetDirFormat;
+use pylon_table::{IcebergFormat, ParquetDirFormat, TableFormat};
 
 pub struct QueryResult {
     pub schema: SchemaRef,
@@ -31,6 +32,63 @@ pub enum PylonError {
     Plan(#[from] PlanError),
     #[error(transparent)]
     Exec(#[from] ExecError),
+    #[error("catalog error: {0}")]
+    Catalog(String),
+}
+
+/// 查询入口的表格式配置；默认保持本地 Parquet 目录形态。
+#[derive(Debug, Clone)]
+pub enum CatalogConfig {
+    ParquetDir,
+    IcebergLocalSqlite {
+        database: PathBuf,
+        warehouse: PathBuf,
+    },
+}
+
+impl CatalogConfig {
+    pub fn from_env() -> Result<Self, PylonError> {
+        match (
+            std::env::var("PYLON_ICEBERG_DB"),
+            std::env::var("PYLON_ICEBERG_WAREHOUSE"),
+        ) {
+            (Ok(database), Ok(warehouse)) => Ok(Self::IcebergLocalSqlite {
+                database: database.into(),
+                warehouse: warehouse.into(),
+            }),
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(PylonError::Catalog(
+                "PYLON_ICEBERG_DB and PYLON_ICEBERG_WAREHOUSE must be set together".into(),
+            )),
+            (Err(_), Err(_)) => Ok(Self::ParquetDir),
+        }
+    }
+
+    pub fn table_format(&self, data_dir: &Path) -> Result<Box<dyn TableFormat>, PylonError> {
+        match self {
+            Self::ParquetDir => Ok(Box::new(ParquetDirFormat::new(data_dir))),
+            Self::IcebergLocalSqlite {
+                database,
+                warehouse,
+            } => {
+                let runtime = catalog_runtime()?;
+                let format = runtime
+                    .block_on(IcebergFormat::new_local_sqlite(database, warehouse))
+                    .map_err(|error| PylonError::Catalog(error.to_string()))?;
+                Ok(Box::new(format))
+            }
+        }
+    }
+}
+
+fn catalog_runtime() -> Result<&'static tokio::runtime::Runtime, PylonError> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    Ok(RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .expect("create catalog runtime")
+    }))
 }
 
 impl PylonError {
@@ -38,7 +96,7 @@ impl PylonError {
     pub fn render(&self, sql: &str) -> String {
         match self {
             PylonError::Plan(e) => e.render(sql),
-            PylonError::Exec(e) => format!("error: {e}"),
+            PylonError::Catalog(_) | PylonError::Exec(_) => format!("error: {self}"),
         }
     }
 }
@@ -53,8 +111,8 @@ pub fn run_query_with(
     data_dir: &Path,
     driver: &PipelineDriver,
 ) -> Result<QueryResult, PylonError> {
-    let format = ParquetDirFormat::new(data_dir);
-    let pipeline = pylon_plan::plan(sql, &format)?;
+    let format = CatalogConfig::from_env()?.table_format(data_dir)?;
+    let pipeline = pylon_plan::plan(sql, format.as_ref())?;
     let batches = driver.run(&pipeline)?;
     Ok(QueryResult {
         schema: pipeline.output_schema,

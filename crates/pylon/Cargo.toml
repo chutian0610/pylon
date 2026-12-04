@@ -11,6 +11,7 @@ pylon-table = { workspace = true }
 pylon-plan = { workspace = true }
 pylon-exec = { workspace = true }
 arrow = { workspace = true }
+tokio = { workspace = true }
 clap = { workspace = true }
 thiserror = { workspace = true }
 

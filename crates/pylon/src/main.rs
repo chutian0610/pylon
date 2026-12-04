@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use pylon_sql::Statement;
 
 /// Pylon：Arrow-native SQL 查询引擎（M1 单机）。
 #[derive(Parser, Debug)]
@@ -39,8 +40,16 @@ fn main() -> ExitCode {
         };
     }
     if cli.explain {
-        let format = pylon_table::ParquetDirFormat::new(&cli.data_dir);
-        return match pylon_plan::plan_explain(&cli.sql, &format) {
+        let format = match pylon::CatalogConfig::from_env()
+            .and_then(|config| config.table_format(&cli.data_dir))
+        {
+            Ok(format) => format,
+            Err(err) => {
+                eprintln!("{}", err.render(&cli.sql));
+                return ExitCode::from(1);
+            }
+        };
+        return match pylon_plan::plan_explain(&cli.sql, format.as_ref()) {
             Ok(e) => {
                 println!(
                     "logical (before):\n{}",
@@ -61,6 +70,13 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+    let parsed = pylon_sql::parse(&cli.sql);
+    if matches!(
+        parsed,
+        Ok(Statement::ShowTables(_)) | Ok(Statement::Describe { .. })
+    ) {
+        return execute_metadata_cli(&cli);
     }
     let result = match pylon::run_query(&cli.sql, &cli.data_dir) {
         Ok(result) => result,
@@ -83,6 +99,38 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("error: failed to render result: {err}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn execute_metadata_cli(cli: &Cli) -> ExitCode {
+    let format = match pylon::CatalogConfig::from_env()
+        .and_then(|config| config.table_format(&cli.data_dir))
+    {
+        Ok(format) => format,
+        Err(err) => {
+            eprintln!("{}", err.render(&cli.sql));
+            return ExitCode::from(1);
+        }
+    };
+    let result = pylon_plan::plan_metadata(&cli.sql, format.as_ref())
+        .and_then(|plan| pylon_plan::execute_metadata(plan, format.as_ref()))
+        .map_err(pylon_plan::PlanError::from)
+        .map_err(pylon::PylonError::from);
+    match result {
+        Ok(result) => match pylon::output::render_table(&result.schema, &result.batches) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: failed to render result: {err}");
+                ExitCode::from(2)
+            }
+        },
+        Err(err) => {
+            eprintln!("{}", err.render(&cli.sql));
+            ExitCode::from(1)
         }
     }
 }

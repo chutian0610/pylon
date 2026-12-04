@@ -10,7 +10,9 @@ use arrow::array::AsArray;
 use arrow::compute::concat_batches;
 use arrow::datatypes::{Float64Type, Int64Type};
 use pylon::run_query;
-use pylon_table::testing::{FixtureSpec, expected_rows, fixture_row, write_fixture_table};
+use pylon_table::testing::{
+    FixtureSpec, create_iceberg_partitioned_table, expected_rows, fixture_row, write_fixture_table,
+};
 
 /// 2 文件 × 5 行 = 10 行：`LIMIT 10` 恰好覆盖全表，结果集与 oracle 可逐行比较。
 const SPEC: FixtureSpec = FixtureSpec {
@@ -109,6 +111,77 @@ fn exact_rendering_of_small_result() {
          \x20-4 | s1 | 0.25\n\
          (2 rows)\n"
     );
+}
+
+#[test]
+fn show_tables_lists_fixture_table() {
+    let dir = fixture(SPEC);
+    let out = pylon(dir.path(), "SHOW TABLES");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), " table\n-------\n t\n(1 row)\n");
+}
+
+#[test]
+fn describe_prints_fixture_schema() {
+    let dir = fixture(SPEC);
+    let out = pylon(dir.path(), "DESCRIBE t");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        " column_name | data_type | nullable\n\
+         -------------+-----------+----------\n\
+         \x20a           | Int64     | false\n\
+         \x20b           | Utf8      | true\n\
+         \x20c           | Float64   | false\n\
+         (3 rows)\n"
+    );
+}
+
+#[test]
+fn iceberg_env_reads_local_sqlite_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async { create_iceberg_partitioned_table(dir.path(), "t").await })
+        .unwrap();
+    let database = dir.path().join("catalog.db");
+    let warehouse = dir.path().join("warehouse");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_pylon"))
+        .env("PYLON_ICEBERG_DB", &database)
+        .env("PYLON_ICEBERG_WAREHOUSE", &warehouse)
+        .arg("SHOW TABLES")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), " table\n-------\n t\n(1 row)\n");
+
+    for (sql, expected) in [
+        (
+            "DESCRIBE t",
+            " column_name     | data_type | nullable\n\
+             -----------------+-----------+----------\n\
+             \x20id              | Int64     | false\n\
+             \x20partition_value | Int64     | false\n\
+             (2 rows)\n",
+        ),
+        (
+            "SELECT COUNT(*) FROM t",
+            " count(*)\n----------\n        3\n(1 row)\n",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pylon"))
+            .env("PYLON_ICEBERG_DB", &database)
+            .env("PYLON_ICEBERG_WAREHOUSE", &warehouse)
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{sql}: {}", stderr(&out));
+        assert_eq!(stdout(&out), expected, "{sql}");
+    }
 }
 
 #[test]
@@ -526,7 +599,7 @@ fn explain_prints_both_logical_levels_and_physical() {
 }
 
 #[test]
-fn explain_of_aggregate_shows_logical_and_names_physical_gap() {
+fn explain_of_aggregate_shows_physical_pipeline() {
     let dir = fixture(SPEC);
     let out = Command::new(env!("CARGO_BIN_EXE_pylon"))
         .arg("--explain")
@@ -541,11 +614,15 @@ fn explain_of_aggregate_shows_logical_and_names_physical_gap() {
         text.contains("Aggregate keys=[b] aggs=[count(*)]"),
         "{text}"
     );
-    assert!(text.contains("physical: not planned yet"), "{text}");
+    assert!(text.contains("physical:"), "{text}");
+    assert!(
+        text.contains("Aggregate keys=[b] aggs=[count(*)]"),
+        "{text}"
+    );
 
     // 执行路径仍是带位置的用户错误
     let out = pylon(dir.path(), "SELECT b, COUNT(*) FROM t GROUP BY b");
-    assert_user_error(&out, &["aggregate functions is not supported yet"]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 #[test]
