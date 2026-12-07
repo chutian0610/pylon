@@ -13,6 +13,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
 use parquet::arrow::ArrowWriter;
 use pylon::run_query;
+use pylon_distributed::{run_remote_query, serve_worker};
 use pylon_table::testing::{
     FixtureSpec, create_iceberg_decimal_table, create_iceberg_partitioned_table, expected_rows,
     fixture_row, write_fixture_table,
@@ -700,6 +701,74 @@ fn duckdb_oracle_agrees_on_same_parquet_directory() {
         );
     }
     eprintln!("DuckDB oracle: {} queries agreed", cases.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_worker_remote_scan_matches_local_and_duckdb() {
+    let dir = fixture(SPEC);
+    let sql = "SELECT a FROM t WHERE a > 4";
+    let local_sql = sql.to_string();
+    let local_data_dir = dir.path().to_path_buf();
+    #[allow(clippy::result_large_err)]
+    let local = tokio::task::spawn_blocking(move || run_query(&local_sql, &local_data_dir))
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint = "127.0.0.1:50053".to_string();
+    let data_dir = dir.path().to_path_buf();
+    let worker_endpoint = endpoint.clone();
+    let worker = tokio::spawn(async move {
+        serve_worker(&worker_endpoint, &data_dir)
+            .await
+            .expect("worker should serve until cancelled");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let format = pylon::CatalogConfig::ParquetDir
+        .table_format(dir.path())
+        .unwrap();
+    let sql = sql.to_string();
+    let remote = run_remote_query(&endpoint, &sql, format.as_ref())
+        .await
+        .unwrap();
+    worker.abort();
+
+    assert_eq!(local.schema, remote.schema);
+    let local_rows = normalized_sorted(query_result_rows(&local));
+    let remote_rows = normalized_sorted(plan_query_result_rows(&remote));
+    assert_eq!(local_rows, remote_rows);
+    assert_eq!(local_rows, expected_fixture_sql_rows());
+    assert_eq!(remote_rows, expected_fixture_sql_rows());
+
+    if let Some(duckdb) = duckdb_binary() {
+        let glob = dir.path().join("t").join("*.parquet");
+        let glob = glob.to_str().unwrap();
+        let duck_rows = duckdb_rows(
+            &duckdb,
+            &format!("SELECT a FROM read_parquet('{glob}') WHERE a > 4 LIMIT 10"),
+        );
+        assert_eq!(remote_rows, normalized_sorted(duck_rows));
+    } else if std::env::var_os("PYLON_REQUIRE_DUCKDB").is_some() {
+        panic!("PYLON_REQUIRE_DUCKDB is set but duckdb was not found");
+    }
+}
+
+fn query_result_rows(result: &pylon::QueryResult) -> Vec<Vec<String>> {
+    let text = pylon::output::render_table(&result.schema, &result.batches).unwrap();
+    parse_table(&text).1
+}
+
+fn plan_query_result_rows(result: &pylon_plan::QueryResult) -> Vec<Vec<String>> {
+    let text = pylon::output::render_table(&result.schema, &result.batches).unwrap();
+    parse_table(&text).1
+}
+
+fn expected_fixture_sql_rows() -> Vec<Vec<String>> {
+    let expected = expected_rows(SPEC)
+        .into_iter()
+        .filter(|row| row.a > 4)
+        .map(|row| vec![row.a.to_string()])
+        .collect::<Vec<_>>();
+    normalized_sorted(expected)
 }
 
 // ---- M1/T3：WHERE / 表达式投影 / --explain ----

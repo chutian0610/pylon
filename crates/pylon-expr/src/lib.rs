@@ -11,6 +11,8 @@
 pub mod coerce;
 pub mod eval;
 pub mod fold;
+#[cfg(feature = "serde")]
+pub mod serde;
 
 use std::fmt;
 use std::sync::Arc;

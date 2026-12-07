@@ -1,0 +1,277 @@
+//! Optional wire mirror for bound expressions.
+
+use std::convert::TryFrom;
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::ipc::reader::StreamReader;
+use arrow::ipc::writer::StreamWriter;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+use crate::{BinaryOp, Expr, Scalar};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireDataType(Vec<u8>);
+
+impl TryFrom<&DataType> for WireDataType {
+    type Error = arrow::error::ArrowError;
+
+    fn try_from(value: &DataType) -> Result<Self, Self::Error> {
+        let schema = Schema::new(vec![Field::new("", value.clone(), true)]);
+        let mut buffer = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut buffer, &schema)?;
+        writer.finish()?;
+        Ok(Self(buffer))
+    }
+}
+
+impl TryFrom<WireDataType> for DataType {
+    type Error = arrow::error::ArrowError;
+
+    fn try_from(value: WireDataType) -> Result<Self, Self::Error> {
+        let reader = StreamReader::try_new(std::io::Cursor::new(value.0), None)?;
+        Ok(reader.schema().field(0).data_type().clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WireScalar {
+    Null(WireDataType),
+    Int64(i64),
+    Float64(f64),
+    Decimal(i128, u8, i8),
+    Utf8(String),
+    Boolean(bool),
+    Date32(i32),
+    IntervalDayTime {
+        days: i32,
+        milliseconds: i32,
+    },
+    IntervalMonthDayNano {
+        months: i32,
+        days: i32,
+        nanoseconds: i64,
+    },
+}
+
+impl TryFrom<&Scalar> for WireScalar {
+    type Error = arrow::error::ArrowError;
+
+    fn try_from(value: &Scalar) -> Result<Self, Self::Error> {
+        Ok(match value {
+            Scalar::Null(data_type) => Self::Null(WireDataType::try_from(data_type)?),
+            Scalar::Int64(value) => Self::Int64(*value),
+            Scalar::Float64(value) => Self::Float64(*value),
+            Scalar::Decimal(value, precision, scale) => Self::Decimal(*value, *precision, *scale),
+            Scalar::Utf8(value) => Self::Utf8(value.clone()),
+            Scalar::Boolean(value) => Self::Boolean(*value),
+            Scalar::Date32(value) => Self::Date32(*value),
+            Scalar::IntervalDayTime(value) => Self::IntervalDayTime {
+                days: value.days,
+                milliseconds: value.milliseconds,
+            },
+            Scalar::IntervalMonthDayNano(value) => Self::IntervalMonthDayNano {
+                months: value.months,
+                days: value.days,
+                nanoseconds: value.nanoseconds,
+            },
+        })
+    }
+}
+
+impl TryFrom<WireScalar> for Scalar {
+    type Error = arrow::error::ArrowError;
+
+    fn try_from(value: WireScalar) -> Result<Self, Self::Error> {
+        Ok(match value {
+            WireScalar::Null(data_type) => Scalar::Null(DataType::try_from(data_type)?),
+            WireScalar::Int64(value) => Scalar::Int64(value),
+            WireScalar::Float64(value) => Scalar::Float64(value),
+            WireScalar::Decimal(value, precision, scale) => {
+                Scalar::Decimal(value, precision, scale)
+            }
+            WireScalar::Utf8(value) => Scalar::Utf8(value),
+            WireScalar::Boolean(value) => Scalar::Boolean(value),
+            WireScalar::Date32(value) => Scalar::Date32(value),
+            WireScalar::IntervalDayTime { days, milliseconds } => {
+                Scalar::IntervalDayTime(arrow_buffer::IntervalDayTime { days, milliseconds })
+            }
+            WireScalar::IntervalMonthDayNano {
+                months,
+                days,
+                nanoseconds,
+            } => Scalar::IntervalMonthDayNano(arrow_buffer::IntervalMonthDayNano {
+                months,
+                days,
+                nanoseconds,
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WireExpr {
+    Column {
+        index: usize,
+        name: String,
+        data_type: WireDataType,
+    },
+    Literal {
+        value: WireScalar,
+        data_type: WireDataType,
+    },
+    Cast {
+        expr: Box<WireExpr>,
+        to: WireDataType,
+    },
+    Not {
+        expr: Box<WireExpr>,
+    },
+    Neg {
+        expr: Box<WireExpr>,
+        data_type: WireDataType,
+    },
+    IsNull {
+        expr: Box<WireExpr>,
+        negated: bool,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<WireExpr>,
+        right: Box<WireExpr>,
+        data_type: WireDataType,
+    },
+}
+
+impl TryFrom<&Expr> for WireExpr {
+    type Error = arrow::error::ArrowError;
+
+    fn try_from(value: &Expr) -> Result<Self, Self::Error> {
+        Ok(match value {
+            Expr::Column {
+                index,
+                name,
+                data_type,
+            } => Self::Column {
+                index: *index,
+                name: name.to_string(),
+                data_type: WireDataType::try_from(data_type)?,
+            },
+            Expr::Literal { value, data_type } => Self::Literal {
+                value: WireScalar::try_from(value)?,
+                data_type: WireDataType::try_from(data_type)?,
+            },
+            Expr::Cast { expr, to } => Self::Cast {
+                expr: Box::new(WireExpr::try_from(expr.as_ref())?),
+                to: WireDataType::try_from(to)?,
+            },
+            Expr::Not { expr } => Self::Not {
+                expr: Box::new(WireExpr::try_from(expr.as_ref())?),
+            },
+            Expr::Neg { expr, data_type } => Self::Neg {
+                expr: Box::new(WireExpr::try_from(expr.as_ref())?),
+                data_type: WireDataType::try_from(data_type)?,
+            },
+            Expr::IsNull { expr, negated } => Self::IsNull {
+                expr: Box::new(WireExpr::try_from(expr.as_ref())?),
+                negated: *negated,
+            },
+            Expr::Binary {
+                op,
+                left,
+                right,
+                data_type,
+            } => Self::Binary {
+                op: *op,
+                left: Box::new(WireExpr::try_from(left.as_ref())?),
+                right: Box::new(WireExpr::try_from(right.as_ref())?),
+                data_type: WireDataType::try_from(data_type)?,
+            },
+        })
+    }
+}
+
+impl TryFrom<WireExpr> for Expr {
+    type Error = arrow::error::ArrowError;
+
+    fn try_from(value: WireExpr) -> Result<Self, Self::Error> {
+        Ok(match value {
+            WireExpr::Column {
+                index,
+                name,
+                data_type,
+            } => Self::Column {
+                index,
+                name: Arc::from(name.as_str()),
+                data_type: DataType::try_from(data_type)?,
+            },
+            WireExpr::Literal { value, data_type } => Self::Literal {
+                value: Scalar::try_from(value)?,
+                data_type: DataType::try_from(data_type)?,
+            },
+            WireExpr::Cast { expr, to } => Self::Cast {
+                expr: Box::new(Expr::try_from(*expr)?),
+                to: DataType::try_from(to)?,
+            },
+            WireExpr::Not { expr } => Self::Not {
+                expr: Box::new(Expr::try_from(*expr)?),
+            },
+            WireExpr::Neg { expr, data_type } => Self::Neg {
+                expr: Box::new(Expr::try_from(*expr)?),
+                data_type: DataType::try_from(data_type)?,
+            },
+            WireExpr::IsNull { expr, negated } => Self::IsNull {
+                expr: Box::new(Expr::try_from(*expr)?),
+                negated,
+            },
+            WireExpr::Binary {
+                op,
+                left,
+                right,
+                data_type,
+            } => Self::Binary {
+                op,
+                left: Box::new(Expr::try_from(*left)?),
+                right: Box::new(Expr::try_from(*right)?),
+                data_type: DataType::try_from(data_type)?,
+            },
+        })
+    }
+}
+
+impl Serialize for BinaryOp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.symbol())
+    }
+}
+
+impl<'de> Deserialize<'de> for BinaryOp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let symbol = String::deserialize(deserializer)?;
+        Self::all_symbols()
+            .into_iter()
+            .find(|(wire, _)| wire == &symbol)
+            .map(|(_, op)| op)
+            .ok_or_else(|| D::Error::custom(format!("unknown binary operator: {symbol}")))
+    }
+}
+
+impl BinaryOp {
+    fn all_symbols() -> Vec<(&'static str, Self)> {
+        use BinaryOp::*;
+        vec![
+            ("+", Add),
+            ("-", Sub),
+            ("*", Mul),
+            ("/", Div),
+            ("=", Eq),
+            ("<>", NotEq),
+            ("<", Lt),
+            ("<=", LtEq),
+            (">", Gt),
+            (">=", GtEq),
+            ("AND", And),
+            ("OR", Or),
+        ]
+    }
+}

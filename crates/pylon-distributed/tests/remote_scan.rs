@@ -1,0 +1,112 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arrow::array::{Int64Array, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use parquet::arrow::ArrowWriter;
+use pylon_distributed::{
+    decode_fragment, encode_fragment, execute_fragment, run_remote_scan, serve_worker,
+};
+use tokio::task::JoinHandle;
+
+async fn start_worker(endpoint: String, data_dir: PathBuf) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        serve_worker(&endpoint, &data_dir)
+            .await
+            .expect("worker should serve until cancelled");
+    })
+}
+
+fn write_parquet(root: &Path, batches: Vec<RecordBatch>) -> PathBuf {
+    let directory = root.join("orders");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("part.parquet");
+    let mut writer = ArrowWriter::try_new(
+        fs::File::create(&path).unwrap(),
+        batches.first().unwrap().schema(),
+        None,
+    )
+    .unwrap();
+    for batch in batches {
+        writer.write(&batch).unwrap();
+    }
+    writer.close().unwrap();
+    path
+}
+
+fn batch(schema: &SchemaRef, order_id: Vec<i64>, region: Vec<&str>) -> RecordBatch {
+    RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(order_id)),
+            Arc::new(StringArray::from(region)),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn fragment_roundtrip_executes_scan_filter_and_project() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, true),
+    ]));
+    let data_dir = tempfile::tempdir().unwrap();
+    write_parquet(
+        data_dir.path(),
+        vec![batch(&schema, vec![1, 2, 3], vec!["west", "east", "west"])],
+    );
+    let format = pylon_table::ParquetDirFormat::new(data_dir.path());
+    let pipeline = pylon_plan::plan(
+        "SELECT order_id + 1 FROM orders WHERE region = 'west'",
+        &format,
+    )
+    .unwrap();
+    unsafe {
+        std::env::set_var("PYLON_DATA_DIR", data_dir.path());
+    }
+
+    let encoded = encode_fragment(&pipeline, &[]).unwrap();
+    let decoded = decode_fragment(&encoded).unwrap();
+    assert_eq!(decoded.table, pipeline.table);
+    assert_eq!(decoded.projection, pipeline.scan.projection);
+    let result = execute_fragment(&decoded, data_dir.path()).unwrap();
+    let rows: usize = result.batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 2);
+    assert_eq!(
+        result.schema,
+        Arc::new(Schema::new(vec![Field::new(
+            "order_id + 1",
+            DataType::Int64,
+            true
+        )]))
+    );
+}
+
+#[tokio::test]
+async fn flight_worker_executes_remote_scan() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, true),
+    ]));
+    let data_dir = tempfile::tempdir().unwrap();
+    write_parquet(
+        data_dir.path(),
+        vec![batch(&schema, vec![1, 2, 3], vec!["west", "east", "west"])],
+    );
+    let format = pylon_table::ParquetDirFormat::new(data_dir.path());
+    let pipeline = pylon_plan::plan(
+        "SELECT order_id + 1 FROM orders WHERE region = 'west'",
+        &format,
+    )
+    .unwrap();
+    let fragment = decode_fragment(&encode_fragment(&pipeline, &[]).unwrap()).unwrap();
+    let endpoint = "127.0.0.1:50052".to_string();
+    let worker = start_worker(endpoint.clone(), data_dir.path().to_path_buf()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let result = run_remote_scan(&endpoint, &fragment).await.unwrap();
+    let rows: usize = result.batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 2);
+    worker.abort();
+}

@@ -8,5 +8,9 @@ rust-version.workspace = true
 [dependencies]
 arrow = { workspace = true }
 arrow-buffer = { workspace = true }
+serde = { workspace = true, optional = true }
 thiserror = { workspace = true }
+
+[features]
+serde = ["dep:serde"]
 
