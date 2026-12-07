@@ -110,3 +110,54 @@ async fn flight_worker_executes_remote_scan() {
     assert_eq!(rows, 2);
     worker.abort();
 }
+
+#[test]
+fn fragment_roundtrip_executes_group_by_aggregate() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, true),
+        Field::new("amount", DataType::Float64, true),
+    ]));
+    let data_dir = tempfile::tempdir().unwrap();
+    let directory = data_dir.path().join("orders");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("part.parquet");
+    let batches = vec![
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["west", "east", "west"])),
+                Arc::new(arrow::array::Float64Array::from(vec![
+                    Some(10.0),
+                    Some(20.0),
+                    Some(30.0),
+                ])),
+            ],
+        )
+        .unwrap(),
+    ];
+    let mut writer = ArrowWriter::try_new(
+        fs::File::create(&path).unwrap(),
+        batches.first().unwrap().schema(),
+        None,
+    )
+    .unwrap();
+    for batch in &batches {
+        writer.write(batch).unwrap();
+    }
+    writer.close().unwrap();
+
+    let format = pylon_table::ParquetDirFormat::new(data_dir.path());
+    let pipeline = pylon_plan::plan(
+        "SELECT region, COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM orders GROUP BY region",
+        &format,
+    )
+    .unwrap();
+    let encoded = encode_fragment(&pipeline, &[]).unwrap();
+    let decoded = decode_fragment(&encoded).unwrap();
+    assert!(decoded.aggregate.is_some());
+    let result = execute_fragment(&decoded, data_dir.path()).unwrap();
+    let rows: usize = result.batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 2);
+}

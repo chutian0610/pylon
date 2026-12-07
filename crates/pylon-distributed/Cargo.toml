@@ -10,6 +10,7 @@ arrow = { workspace = true }
 pylon-expr = { workspace = true, features = ["serde"] }
 pylon-exec = { workspace = true }
 pylon-plan = { workspace = true }
+pylon-sql = { workspace = true }
 pylon-table = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

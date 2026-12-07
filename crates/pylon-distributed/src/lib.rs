@@ -36,6 +36,8 @@ pub struct QueryFragment {
     pub files: Vec<String>,
     pub projection: Vec<usize>,
     pub ops: Vec<WireOperator>,
+    pub aggregate: Option<WireAggregateSpec>,
+    pub post_aggregate_projection: Option<(Vec<pylon_expr::serde::WireExpr>, Vec<u8>)>,
     pub output_schema: Vec<u8>,
 }
 
@@ -48,6 +50,58 @@ pub enum WireOperator {
         exprs: Vec<pylon_expr::serde::WireExpr>,
         schema: Vec<u8>,
     },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WireAggregateSpec {
+    pub keys: Vec<pylon_expr::serde::WireExpr>,
+    pub aggs: Vec<WireAggExpr>,
+    pub schema: Vec<u8>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WireAggExpr {
+    pub func: WireAggFunc,
+    pub arg: Option<pylon_expr::serde::WireExpr>,
+    pub name: String,
+    pub data_type: pylon_expr::serde::WireDataType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WireAggFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl TryFrom<pylon_sql::AggFunc> for WireAggFunc {
+    type Error = FragmentError;
+
+    fn try_from(value: pylon_sql::AggFunc) -> Result<Self, Self::Error> {
+        Ok(match value {
+            pylon_sql::AggFunc::Count => Self::Count,
+            pylon_sql::AggFunc::Sum => Self::Sum,
+            pylon_sql::AggFunc::Min => Self::Min,
+            pylon_sql::AggFunc::Max => Self::Max,
+            pylon_sql::AggFunc::Avg => Self::Avg,
+        })
+    }
+}
+
+impl TryFrom<WireAggFunc> for pylon_sql::AggFunc {
+    type Error = FragmentError;
+
+    fn try_from(value: WireAggFunc) -> Result<Self, Self::Error> {
+        Ok(match value {
+            WireAggFunc::Count => Self::Count,
+            WireAggFunc::Sum => Self::Sum,
+            WireAggFunc::Min => Self::Min,
+            WireAggFunc::Max => Self::Max,
+            WireAggFunc::Avg => Self::Avg,
+        })
+    }
 }
 
 pub fn encode_fragment(
@@ -65,9 +119,9 @@ pub fn encode_fragment(
         .iter()
         .map(|split| split.describe())
         .collect::<Vec<_>>();
-    if pipeline.aggregate.is_some() || pipeline.sort.is_some() {
+    if pipeline.sort.is_some() {
         return Err(FragmentError::Encode(
-            "remote scan fragments support scan, filter, and project only".to_string(),
+            "remote fragments support scan, filter, project, and aggregate only".to_string(),
         ));
     }
     let ops = pipeline
@@ -75,11 +129,32 @@ pub fn encode_fragment(
         .iter()
         .map(wire_operator)
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let aggregate = pipeline
+        .aggregate
+        .as_ref()
+        .map(wire_aggregate_spec)
+        .transpose()?;
+    let post_aggregate_projection = pipeline
+        .post_aggregate_projection
+        .as_ref()
+        .map(|(exprs, schema)| -> std::result::Result<_, FragmentError> {
+            Ok((
+                exprs
+                    .iter()
+                    .map(pylon_expr::serde::WireExpr::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|error| FragmentError::Encode(error.to_string()))?,
+                encode_schema(schema)?,
+            ))
+        })
+        .transpose()?;
     serde_json::to_vec(&QueryFragment {
         table: pipeline.table.clone(),
         files: files.to_vec(),
         projection: pipeline.scan.projection.clone(),
         ops,
+        aggregate,
+        post_aggregate_projection,
         output_schema: encode_schema(&pipeline.output_schema)?,
     })
     .map_err(|error| FragmentError::Encode(error.to_string()))
@@ -139,6 +214,25 @@ fn rebuild_pipeline(
         .iter()
         .map(local_operator)
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let aggregate = fragment
+        .aggregate
+        .as_ref()
+        .map(local_aggregate_spec)
+        .transpose()?;
+    let post_aggregate_projection = fragment
+        .post_aggregate_projection
+        .as_ref()
+        .map(|(exprs, schema)| -> std::result::Result<_, FragmentError> {
+            Ok((
+                exprs
+                    .iter()
+                    .map(|expr| Expr::try_from(expr.clone()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|error| FragmentError::Decode(error.to_string()))?,
+                std::sync::Arc::new(decode_schema(schema)?),
+            ))
+        })
+        .transpose()?;
     Ok(Pipeline {
         table: fragment.table.clone(),
         scan,
@@ -146,8 +240,8 @@ fn rebuild_pipeline(
         ops,
         output_schema: std::sync::Arc::new(decode_schema(&fragment.output_schema)?),
         limit: None,
-        aggregate: None,
-        post_aggregate_projection: None,
+        aggregate,
+        post_aggregate_projection,
         sort: None,
     })
 }
@@ -169,6 +263,38 @@ fn wire_operator(operator: &Operator) -> std::result::Result<WireOperator, Fragm
     }
 }
 
+fn wire_aggregate_spec(
+    spec: &pylon_plan::AggregateSpec,
+) -> std::result::Result<WireAggregateSpec, FragmentError> {
+    Ok(WireAggregateSpec {
+        keys: spec
+            .keys
+            .iter()
+            .map(pylon_expr::serde::WireExpr::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| FragmentError::Encode(error.to_string()))?,
+        aggs: spec
+            .aggs
+            .iter()
+            .map(|agg| -> std::result::Result<WireAggExpr, FragmentError> {
+                Ok(WireAggExpr {
+                    func: WireAggFunc::try_from(agg.func)?,
+                    arg: agg
+                        .arg
+                        .as_ref()
+                        .map(pylon_expr::serde::WireExpr::try_from)
+                        .transpose()
+                        .map_err(|error| FragmentError::Encode(error.to_string()))?,
+                    name: agg.name.clone(),
+                    data_type: pylon_expr::serde::WireDataType::try_from(&agg.data_type)
+                        .map_err(|error| FragmentError::Encode(error.to_string()))?,
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        schema: encode_schema(&spec.schema)?,
+    })
+}
+
 fn local_operator(operator: &WireOperator) -> std::result::Result<Operator, FragmentError> {
     match operator {
         WireOperator::Filter { predicate } => Ok(Operator::Filter {
@@ -184,6 +310,49 @@ fn local_operator(operator: &WireOperator) -> std::result::Result<Operator, Frag
             schema: std::sync::Arc::new(decode_schema(schema)?),
         }),
     }
+}
+
+fn local_aggregate_spec(
+    spec: &WireAggregateSpec,
+) -> std::result::Result<pylon_plan::AggregateSpec, FragmentError> {
+    Ok(pylon_plan::AggregateSpec {
+        keys: spec
+            .keys
+            .iter()
+            .map(|key| Expr::try_from(key.clone()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| FragmentError::Decode(error.to_string()))?,
+        aggs: spec
+            .aggs
+            .iter()
+            .map(
+                |agg| -> std::result::Result<pylon_plan::AggExpr, FragmentError> {
+                    Ok(pylon_plan::AggExpr {
+                        func: pylon_sql::AggFunc::try_from(agg.func)
+                            .map_err(|error| FragmentError::Decode(error.to_string()))?,
+                        arg: agg
+                            .arg
+                            .clone()
+                            .map(Expr::try_from)
+                            .transpose()
+                            .map_err(|error| FragmentError::Decode(error.to_string()))?,
+                        name: agg.name.clone(),
+                        data_type: wire_data_type(&agg.data_type)?,
+                    })
+                },
+            )
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        schema: std::sync::Arc::new(decode_schema(&spec.schema)?),
+    })
+}
+
+fn wire_data_type(
+    value: &pylon_expr::serde::WireDataType,
+) -> std::result::Result<arrow::datatypes::DataType, FragmentError> {
+    <pylon_expr::serde::WireDataType as TryInto<arrow::datatypes::DataType>>::try_into(
+        value.clone(),
+    )
+    .map_err(|error| FragmentError::Decode(error.to_string()))
 }
 
 fn encode_schema(schema: &arrow::datatypes::Schema) -> std::result::Result<Vec<u8>, FragmentError> {
@@ -228,7 +397,7 @@ pub enum DistributedError {
 pub enum CoordinatorError {
     #[error("metadata statements are not supported by the distributed coordinator")]
     Metadata,
-    #[error("aggregation and ordering are not supported until M2/T3 and M2/T4")]
+    #[error("ordering is not supported until M2/T4")]
     UnsupportedOperator,
     #[error("catalog error: {0}")]
     Catalog(String),
@@ -502,11 +671,26 @@ pub async fn run_remote_query(
     format: &dyn pylon_table::TableFormat,
 ) -> std::result::Result<pylon_plan::QueryResult, CoordinatorError> {
     let pipeline = pylon_plan::plan(sql, format)?;
-    if pipeline.aggregate.is_some() || pipeline.sort.is_some() {
+    if pipeline.sort.is_some() {
+        return Err(CoordinatorError::UnsupportedOperator);
+    }
+    if pipeline.aggregate.as_ref().is_some_and(|spec| {
+        spec.keys
+            .iter()
+            .any(|key| group_key_may_be_null(key, &pipeline.scan_schema))
+    }) {
         return Err(CoordinatorError::UnsupportedOperator);
     }
     let fragment = decode_fragment(&encode_fragment(&pipeline, &[])?)?;
     run_remote_scan(endpoint, &fragment)
         .await
         .map_err(CoordinatorError::from)
+}
+
+fn group_key_may_be_null(key: &Expr, scan_schema: &arrow::datatypes::SchemaRef) -> bool {
+    match key {
+        Expr::Literal { value, .. } => matches!(value, pylon_expr::Scalar::Null(_)),
+        Expr::Column { index, .. } => scan_schema.field(*index).is_nullable(),
+        _ => true,
+    }
 }
