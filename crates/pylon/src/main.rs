@@ -9,8 +9,8 @@ use pylon_sql::Statement;
 #[derive(Parser, Debug)]
 #[command(name = "pylon", version)]
 struct Cli {
-    /// 要执行的 SQL（单条语句）
-    sql: String,
+    /// 要执行的 SQL（单条语句；`--check-workers` 模式下可省略）
+    sql: Option<String>,
 
     /// 只解析并打印 AST，不执行（M1 SQL 面演示）
     #[arg(long)]
@@ -23,18 +23,45 @@ struct Cli {
     /// 数据目录：表 t 解析为 <DIR>/t/*.parquet
     #[arg(long, env = "PYLON_DATA_DIR", default_value = ".", value_name = "DIR")]
     data_dir: PathBuf,
+
+    /// Check the statically configured worker topology, then exit.
+    #[arg(long, env = "PYLON_WORKERS", value_name = "ENDPOINTS")]
+    check_workers: Option<String>,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(workers) = cli.check_workers {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create worker check runtime");
+        let result = runtime.block_on(pylon_distributed::check_topology(&workers));
+        return match result {
+            Ok(endpoints) => {
+                for endpoint in endpoints {
+                    println!("{endpoint}: ok");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let Some(sql) = cli.sql.as_deref() else {
+        eprintln!("error: SQL is required unless --check-workers is set");
+        return ExitCode::from(1);
+    };
     if cli.parse {
-        return match pylon_sql::parse(&cli.sql) {
+        return match pylon_sql::parse(sql) {
             Ok(stmt) => {
                 println!("{}", pylon_sql::pretty::render(&stmt));
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("{}", e.render(&cli.sql));
+                eprintln!("{}", e.render(sql));
                 ExitCode::from(1)
             }
         };
@@ -43,7 +70,7 @@ fn main() -> ExitCode {
         let config = match pylon::CatalogConfig::from_env() {
             Ok(config) => config,
             Err(err) => {
-                eprintln!("{}", err.render(&cli.sql));
+                eprintln!("{}", err.render(sql));
                 return ExitCode::from(1);
             }
         };
@@ -51,11 +78,11 @@ fn main() -> ExitCode {
         let format = match config.table_format(&cli.data_dir) {
             Ok(format) => format,
             Err(err) => {
-                eprintln!("{}", err.render(&cli.sql));
+                eprintln!("{}", err.render(sql));
                 return ExitCode::from(1);
             }
         };
-        return match pylon_plan::plan_explain(&cli.sql, format.as_ref()) {
+        return match pylon_plan::plan_explain(sql, format.as_ref()) {
             Ok(e) => {
                 println!(
                     "logical (before):\n{}",
@@ -72,22 +99,22 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("{}", e.render(&cli.sql));
+                eprintln!("{}", e.render(sql));
                 ExitCode::from(1)
             }
         };
     }
-    let parsed = pylon_sql::parse(&cli.sql);
+    let parsed = pylon_sql::parse(sql);
     if matches!(
         parsed,
         Ok(Statement::ShowTables(_)) | Ok(Statement::Describe { .. })
     ) {
-        return execute_metadata_cli(&cli);
+        return execute_metadata_cli(&cli, sql);
     }
-    let result = match pylon::run_query(&cli.sql, &cli.data_dir) {
+    let result = match pylon::run_query(sql, &cli.data_dir) {
         Ok(result) => result,
         Err(err) => {
-            eprintln!("{}", err.render(&cli.sql));
+            eprintln!("{}", err.render(sql));
             return ExitCode::from(1);
         }
     };
@@ -109,11 +136,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn execute_metadata_cli(cli: &Cli) -> ExitCode {
+fn execute_metadata_cli(cli: &Cli, sql: &str) -> ExitCode {
     let config = match pylon::CatalogConfig::from_env() {
         Ok(config) => config,
         Err(err) => {
-            eprintln!("{}", err.render(&cli.sql));
+            eprintln!("{}", err.render(sql));
             return ExitCode::from(1);
         }
     };
@@ -121,11 +148,11 @@ fn execute_metadata_cli(cli: &Cli) -> ExitCode {
     let format = match config.table_format(&cli.data_dir) {
         Ok(format) => format,
         Err(err) => {
-            eprintln!("{}", err.render(&cli.sql));
+            eprintln!("{}", err.render(sql));
             return ExitCode::from(1);
         }
     };
-    let result = pylon_plan::plan_metadata(&cli.sql, format.as_ref())
+    let result = pylon_plan::plan_metadata(sql, format.as_ref())
         .and_then(|plan| pylon_plan::execute_metadata(plan, format.as_ref()))
         .map_err(pylon::PylonError::from);
     match result {
@@ -140,7 +167,7 @@ fn execute_metadata_cli(cli: &Cli) -> ExitCode {
             }
         },
         Err(err) => {
-            eprintln!("{}", err.render(&cli.sql));
+            eprintln!("{}", err.render(sql));
             ExitCode::from(1)
         }
     }

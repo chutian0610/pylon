@@ -6,6 +6,8 @@ members = [
     "crates/pylon-table",
     "crates/pylon-plan",
     "crates/pylon-exec",
+    "crates/pylon-distributed",
+    "crates/pylon-worker",
     "crates/pylon",
 ]
 
@@ -20,6 +22,7 @@ pylon-expr = { path = "crates/pylon-expr" }
 pylon-table = { path = "crates/pylon-table" }
 pylon-plan = { path = "crates/pylon-plan" }
 pylon-exec = { path = "crates/pylon-exec" }
+pylon-distributed = { path = "crates/pylon-distributed" }
 
 # 全仓 arrow/parquet 锁 ^58，跟随 iceberg-rust（ADR-0001 / ADR-0007）。
 arrow = "58.4"
@@ -33,6 +36,8 @@ iceberg-catalog-sql = "=0.10.0"
 iceberg-catalog-rest = "=0.10.0"
 iceberg-storage-opendal = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "fs"] }
+arrow-flight = "58.4"
+tonic = "0.14"
 futures-util = { version = "0.3", features = ["alloc", "std"] }
 async-channel = "2.5"
 clap = { version = "4", features = ["derive", "env"] }
