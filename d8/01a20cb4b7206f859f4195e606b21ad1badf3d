@@ -1,0 +1,54 @@
+crates/pylon-distributed/Cargo.toml
+  s_a288d4d9a3ae70::t_08ecc5cc6e1c3a 13
+crates/pylon-distributed/tests/remote_scan.rs
+  s_a288d4d9a3ae70::t_7c281962067d3f 113-124,140-163
+  s_a288d4d9a3ae70::t_dba05a760104fd 125-139
+crates/pylon/tests/cli.rs
+  s_a288d4d9a3ae70::t_c2b08a8f297131 758
+  s_a288d4d9a3ae70::t_dba05a760104fd 794-796
+  s_a288d4d9a3ae70::t_f3a8252634c276 755-757,759-793,797-803
+crates/pylon-distributed/src/lib.rs
+  s_a288d4d9a3ae70::t_a14bb8fe2638b4 690
+  s_a288d4d9a3ae70::t_0a2943dd18aa8c 693
+  s_a288d4d9a3ae70::t_11f74bbb47438d 39,55-106,122,124,132-134,136,156,266-297,315-327,344-346,356-357,400,674-676,696
+  s_a288d4d9a3ae70::t_aec7193342f68d 217-220,235,243-244,689,691-692,694-695
+  s_a288d4d9a3ae70::t_7a97c8a92530e4 340,347-355
+  s_a288d4d9a3ae70::t_dba05a760104fd 328-339,341-343,677-681
+  s_a288d4d9a3ae70::t_951daacd351185 135
+  s_a288d4d9a3ae70::t_9dfb7a07878d8a 40,137-150,157,221-234
+Cargo.lock
+  s_a288d4d9a3ae70::t_fa35b65f73973b 3121
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d801a20cb4b7206f859f4195e606b21ad1badf3d",
+  "prompts": {},
+  "sessions": {
+    "s_a288d4d9a3ae70": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24f17-90eb-7b43-b937-5a8457020d94",
+        "model": "zhipu/glm-5.3-flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0733a173cb058d": 9,
+    "t_08ecc5cc6e1c3a": 9,
+    "t_0a2943dd18aa8c": 9,
+    "t_11f74bbb47438d": 9,
+    "t_7a97c8a92530e4": 9,
+    "t_7c281962067d3f": 9,
+    "t_951daacd351185": 9,
+    "t_9dfb7a07878d8a": 9,
+    "t_a0a817d40b9405": 9,
+    "t_a14bb8fe2638b4": 9,
+    "t_aec7193342f68d": 9,
+    "t_c2b08a8f297131": 9,
+    "t_cd8e8fab079c35": 9,
+    "t_dba05a760104fd": 9,
+    "t_f3a8252634c276": 9
+  }
+}
