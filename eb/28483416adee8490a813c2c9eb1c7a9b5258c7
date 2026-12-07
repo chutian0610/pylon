@@ -1,0 +1,156 @@
+crates/pylon/src/main.rs
+  s_a288d4d9a3ae70::t_b875ca0d440c56 120-124,128-132,165
+  s_a288d4d9a3ae70::t_be41315e1b1e86 145
+  s_a288d4d9a3ae70::t_ee391a0dcd4ee7 112,173
+  s_a288d4d9a3ae70::t_f69a2d54d0b60c 30-33,111,113-117,134-144,149,166-168,170-172,174-175,183-192
+  s_a288d4d9a3ae70::t_9142d4b56dd397 118-119,125-127,133,146-148,193
+crates/pylon-expr/Cargo.toml
+  s_a288d4d9a3ae70::t_ef4ec47fed0d42 11,14-15
+  s_54cc155f0a137c::t_87a118d1939db0 16
+Cargo.toml
+  s_a288d4d9a3ae70::t_bc72347f686718 45-46
+crates/pylon-distributed/src/lib.rs
+  s_a288d4d9a3ae70::t_223833eea62fe5 397-400,410-412
+  s_a288d4d9a3ae70::t_83e84ef678f333 2,94,274-289,292,340-343
+  s_a288d4d9a3ae70::t_60e7f2351519f7 11,23-32,34,40-41,51-52,86-87,92-93,95,98,100-101,103,152,203
+  s_a288d4d9a3ae70::t_26f6bb44d3beeb 338-339,344-348,350-353,355,457-465,467-468,472-490,494-498,512
+  s_a288d4d9a3ae70::t_7eb27216d42030 236-237,508
+  s_a288d4d9a3ae70::t_9f1d57a20b8bab 44-50,155,172,189,349,491-493
+  s_a288d4d9a3ae70::t_ed1786a53f3c88 57-67,227-232,235,238-242,469-471,499-507,509-511
+  s_a288d4d9a3ae70::t_03f146d76fcb9d 13
+  s_a288d4d9a3ae70::t_a4362167982b02 70
+  s_a288d4d9a3ae70::t_a85612e55efedf 164
+  s_a288d4d9a3ae70::t_86af5b99c92169 354,466
+  s_a288d4d9a3ae70::t_9cfd05ba106f32 88-91
+  s_a288d4d9a3ae70::t_be41315e1b1e86 243-251
+  s_a288d4d9a3ae70::t_40eb2ee8ec3b38 12,14,33,35-39,42-43,53-56,68-69,71-85,96-97,99,102,104-147,149-151,153-154,156-163,165-171,173-188,190-202
+  s_a288d4d9a3ae70::t_95c8423dfd416b 148
+  s_a288d4d9a3ae70::t_ed054af4148c04 204,233-234
+crates/pylon/tests/cli.rs
+  s_a288d4d9a3ae70::t_76b5721dc413d8 710-711,713-715
+  s_a288d4d9a3ae70::t_5ed6af9c185037 16,709,726-732
+  s_a288d4d9a3ae70::t_f5d1c67dba3743 753,761-764,766-770,772-773
+  s_a288d4d9a3ae70::t_ca882b3c6061ad 771
+  s_a288d4d9a3ae70::t_800543496b6af5 739-740,765
+  s_a288d4d9a3ae70::t_478403b494417c 719,721
+  s_a288d4d9a3ae70::t_9c1ad9e58a332e 712
+  s_a288d4d9a3ae70::t_0cf8a068c89a65 737,755-760
+  s_a288d4d9a3ae70::t_42830cdc87897c 706-708,716-718,720,722-725,733-735,738,741-752
+  s_a288d4d9a3ae70::t_c9b5dc1cf51908 736
+  s_a288d4d9a3ae70::t_ae861e39b34c6d 754
+crates/pylon-distributed/Cargo.toml
+  s_a288d4d9a3ae70::t_60e7f2351519f7 13,25-26
+  s_a288d4d9a3ae70::t_1f4471573d3ec3 9,11-12
+  s_a288d4d9a3ae70::t_26f6bb44d3beeb 21
+  s_a288d4d9a3ae70::t_aaf2caa9ad0f70 14-15
+  s_a288d4d9a3ae70::t_40eb2ee8ec3b38 10
+crates/pylon-expr/src/serde.rs
+  s_a288d4d9a3ae70::t_ef4ec47fed0d42 1-8,10-45,55-98,108-113,144-150,156,158-178,185-198,204,206-226,233-242,244-248,250-277
+  s_a288d4d9a3ae70::t_9f1d57a20b8bab 46-54,99-107,114-143,151-155,179-184,199-203,227-232
+  s_a288d4d9a3ae70::t_f4eb44c6117b33 157,205
+  s_a288d4d9a3ae70::t_4b45788f8da694 9,243,249
+crates/pylon-distributed/tests/skeleton.rs
+  s_a288d4d9a3ae70::t_223833eea62fe5 9
+crates/pylon-worker/src/main.rs
+  s_a288d4d9a3ae70::t_223833eea62fe5 2,5-6,13-16,23
+crates/pylon-distributed/tests/remote_scan.rs
+  s_a288d4d9a3ae70::t_704fb0b3a4ebf7 109-110
+  s_a288d4d9a3ae70::t_1f4471573d3ec3 1-7,12,21-28,31,33-44,47-48,51-55,60-61,63,69,77-79,81-84,112
+  s_a288d4d9a3ae70::t_efa89b8c7c2be9 80
+  s_a288d4d9a3ae70::t_9f1d57a20b8bab 29-30,45-46,56-59,64-65,94-97,102-103
+  s_a288d4d9a3ae70::t_c984c816ec8b3e 66-68
+  s_a288d4d9a3ae70::t_141a6a6357e631 62
+  s_a288d4d9a3ae70::t_26f6bb44d3beeb 8-11,14,16-20,85-93,98-101,105,107-108,111
+  s_a288d4d9a3ae70::t_c5ce4d96142873 71-73
+  s_a288d4d9a3ae70::t_9cfd05ba106f32 32,75-76
+  s_a288d4d9a3ae70::t_a4362167982b02 70,104
+  s_a288d4d9a3ae70::t_ac162a4d0142f8 13,15,106
+  s_a288d4d9a3ae70::t_5b107d9d3de101 49-50
+  s_a288d4d9a3ae70::t_477d7dc3985745 74
+crates/pylon-expr/src/lib.rs
+  s_a288d4d9a3ae70::t_7cabf8d11c8d6d 14-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "eb28483416adee8490a813c2c9eb1c7a9b5258c7",
+  "prompts": {},
+  "sessions": {
+    "s_54cc155f0a137c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24e5c-47cf-74f1-8571-c63743b5a01c",
+        "model": "group/smart-split"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    },
+    "s_a288d4d9a3ae70": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24f17-90eb-7b43-b937-5a8457020d94",
+        "model": "zhipu/glm-5.3-flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_03f146d76fcb9d": 4,
+    "t_0752700d8e7a15": 7,
+    "t_0cf8a068c89a65": 4,
+    "t_13b6a34f29bfdf": 4,
+    "t_141a6a6357e631": 4,
+    "t_190d31c1582dfd": 4,
+    "t_1b39acc7fba93c": 4,
+    "t_1f4471573d3ec3": 4,
+    "t_223833eea62fe5": 4,
+    "t_26f6bb44d3beeb": 4,
+    "t_2a136a9ae37a72": 6,
+    "t_2a6571639ccbf2": 4,
+    "t_306b6e3056dbe9": 4,
+    "t_40eb2ee8ec3b38": 4,
+    "t_41fe79c81fd635": 4,
+    "t_42830cdc87897c": 4,
+    "t_477d7dc3985745": 4,
+    "t_478403b494417c": 4,
+    "t_5b107d9d3de101": 4,
+    "t_5ed6af9c185037": 7,
+    "t_60e7f2351519f7": 4,
+    "t_6c69a166db9178": 4,
+    "t_704fb0b3a4ebf7": 4,
+    "t_76b5721dc413d8": 4,
+    "t_7cabf8d11c8d6d": 4,
+    "t_7e317b51e5ef0a": 4,
+    "t_7eb27216d42030": 7,
+    "t_800543496b6af5": 4,
+    "t_838bdbdec1d757": 4,
+    "t_83e84ef678f333": 4,
+    "t_86af5b99c92169": 4,
+    "t_95c8423dfd416b": 7,
+    "t_9c1ad9e58a332e": 4,
+    "t_9cfd05ba106f32": 4,
+    "t_9f1d57a20b8bab": 4,
+    "t_a4362167982b02": 7,
+    "t_a7daf59ae92ad7": 4,
+    "t_a85612e55efedf": 4,
+    "t_aaf2caa9ad0f70": 4,
+    "t_ac162a4d0142f8": 4,
+    "t_b57846eacf3739": 4,
+    "t_b875ca0d440c56": 7,
+    "t_bc72347f686718": 4,
+    "t_be02e55437fd98": 7,
+    "t_be41315e1b1e86": 7,
+    "t_c5ce4d96142873": 4,
+    "t_c984c816ec8b3e": 4,
+    "t_c9b5dc1cf51908": 4,
+    "t_ca882b3c6061ad": 4,
+    "t_dea7ef63b565d1": 4,
+    "t_ed1786a53f3c88": 7,
+    "t_ee391a0dcd4ee7": 7,
+    "t_ef4ec47fed0d42": 4,
+    "t_efa89b8c7c2be9": 4,
+    "t_f4eb44c6117b33": 4,
+    "t_f5d1c67dba3743": 4,
+    "t_f69a2d54d0b60c": 7,
+    "t_fb0ca0b76ff8e1": 4
+  }
+}
