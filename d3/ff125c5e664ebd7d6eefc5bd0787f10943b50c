@@ -1,0 +1,93 @@
+crates/pylon/tests/cli.rs
+  s_a288d4d9a3ae70::t_48c1c6efbe593a 1014-1073
+crates/pylon-exec/src/lib.rs
+  s_a288d4d9a3ae70::t_ef419f9c3c0db0 928,932-935
+  s_a288d4d9a3ae70::t_fd440335a50659 860-869,871-875,877-925,927,929-930,936-937,939-997,999-1001,1003,1005-1007,1009-1024,1038-1050,1052-1060,1062-1136,1138-1179,1181-1211,1213-1218,1221-1239,1241-1252
+  s_a288d4d9a3ae70::t_9c45bd03aefc4f 1008,1025-1037
+  s_a288d4d9a3ae70::t_5ac6ed9e7024e7 37
+  s_a288d4d9a3ae70::t_605b21ea07ed39 926,931,998,1002
+  s_a288d4d9a3ae70::t_c76c9499188d8b 40
+  s_a288d4d9a3ae70::t_cbf62a10e8eccb 1004,1180
+  s_a288d4d9a3ae70::t_fc416ab124b7a3 870,876,1051,1061,1137,1212,1219-1220,1240
+  s_a288d4d9a3ae70::t_10b79c7a37a912 938
+crates/pylon-distributed/tests/remote_scan.rs
+  s_a288d4d9a3ae70::t_fc416ab124b7a3 180,182-185
+  s_a288d4d9a3ae70::t_71da96b7f31c78 179,189
+  s_a288d4d9a3ae70::t_b95659c1f335c4 164-178,181,186-188,190-195
+crates/pylon-distributed/src/lib.rs
+  s_a288d4d9a3ae70::t_8bbb2abb7cf3d4 769
+  s_a288d4d9a3ae70::t_afd3d115dd5e2b 892-894,896,898-902
+  s_a288d4d9a3ae70::t_fc416ab124b7a3 554,567,772,804,852-855,869-875,910,992-993
+  s_a288d4d9a3ae70::t_170d9dd0217830 887
+  s_a288d4d9a3ae70::t_d9b4b0c688ac4c 189
+  s_a288d4d9a3ae70::t_1685046ff6c4c5 197-198,200-201,203,205,208
+  s_a288d4d9a3ae70::t_d2d74e8a2ab75d 538,540-551,558-562,564-566,568-585
+  s_a288d4d9a3ae70::t_693d5ad2896289 744-768,770-771,773-803,805-828,830-833,835-851,856
+  s_a288d4d9a3ae70::t_c925f741d270e4 556-557,563
+  s_a288d4d9a3ae70::t_58910058c9bc6a 829,834
+  s_a288d4d9a3ae70::t_289b6592d89bf3 888-891
+  s_a288d4d9a3ae70::t_b2cd6f03a0593e 932
+  s_a288d4d9a3ae70::t_55517655e07819 915
+  s_a288d4d9a3ae70::t_4e3eaaee2a4b83 857-868,876-886,895,897,903-909,911-914,916-931,933-991,994-1018
+  s_a288d4d9a3ae70::t_c42a0c91b37017 552
+  s_a288d4d9a3ae70::t_152b2d4159e30a 553,555
+crates/pylon/src/main.rs
+  s_a288d4d9a3ae70::t_71cf685b6d129f 140-144
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d3ff125c5e664ebd7d6eefc5bd0787f10943b50c",
+  "prompts": {},
+  "sessions": {
+    "s_a288d4d9a3ae70": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24f17-90eb-7b43-b937-5a8457020d94",
+        "model": "zhipu/glm-5.3-flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_10b79c7a37a912": 11,
+    "t_152b2d4159e30a": 11,
+    "t_1685046ff6c4c5": 11,
+    "t_170d9dd0217830": 11,
+    "t_267b4016059d7c": 11,
+    "t_289b6592d89bf3": 11,
+    "t_3dc033b5957d8e": 11,
+    "t_48c1c6efbe593a": 11,
+    "t_4e3eaaee2a4b83": 11,
+    "t_524753b90d0f76": 11,
+    "t_55517655e07819": 11,
+    "t_58910058c9bc6a": 11,
+    "t_5ac6ed9e7024e7": 11,
+    "t_5d47c8f2660a5a": 11,
+    "t_605b21ea07ed39": 11,
+    "t_67a4d27d6caa3e": 11,
+    "t_693d5ad2896289": 11,
+    "t_71cf685b6d129f": 11,
+    "t_71da96b7f31c78": 11,
+    "t_88eb9214d1a78e": 11,
+    "t_8a794eb9ea5e88": 11,
+    "t_8bbb2abb7cf3d4": 11,
+    "t_9c45bd03aefc4f": 11,
+    "t_afd3d115dd5e2b": 11,
+    "t_b2cd6f03a0593e": 11,
+    "t_b3c547615aa108": 11,
+    "t_b95659c1f335c4": 11,
+    "t_c42a0c91b37017": 11,
+    "t_c76c9499188d8b": 11,
+    "t_c925f741d270e4": 11,
+    "t_cbf62a10e8eccb": 11,
+    "t_d2d74e8a2ab75d": 11,
+    "t_d39d568affd5f8": 11,
+    "t_d5f295e8c3cfa7": 11,
+    "t_d9b4b0c688ac4c": 11,
+    "t_ef419f9c3c0db0": 11,
+    "t_fab4e3ad1314a8": 11,
+    "t_fc416ab124b7a3": 11,
+    "t_fd440335a50659": 11
+  }
+}
