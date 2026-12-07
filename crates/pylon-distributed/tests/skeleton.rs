@@ -6,7 +6,7 @@ async fn start_worker(port: u16) -> (String, JoinHandle<()>) {
     let worker = tokio::spawn({
         let endpoint = endpoint.clone();
         async move {
-            serve_worker(&endpoint)
+            serve_worker(&endpoint, std::path::Path::new("."))
                 .await
                 .expect("worker should serve until cancelled");
         }

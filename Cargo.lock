@@ -3110,8 +3110,18 @@ dependencies = [
 name = "pylon-distributed"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "arrow-flight",
+ "bytes",
  "futures-util",
+ "parquet",
+ "pylon-exec",
+ "pylon-expr",
+ "pylon-plan",
+ "pylon-table",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-stream",
@@ -3141,6 +3151,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "arrow-buffer",
+ "serde",
  "thiserror",
 ]
 

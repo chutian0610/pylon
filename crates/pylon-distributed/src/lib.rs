@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
@@ -7,6 +8,10 @@ use arrow_flight::{
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
 use futures_util::{Stream, StreamExt};
+use pylon_exec::PipelineDriver;
+use pylon_expr::Expr;
+use pylon_plan::{Operator, Pipeline};
+use pylon_table::{ParquetDirFormat, TableFormat};
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -14,6 +19,188 @@ pub const WORKER_HEALTH_ACTION: &str = "pylon-health";
 
 type FlightStream<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send>>;
 type ServiceResult<T> = std::result::Result<Response<T>, Status>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FragmentError {
+    #[error("failed to encode query fragment: {0}")]
+    Encode(String),
+    #[error("failed to decode query fragment: {0}")]
+    Decode(String),
+    #[error("failed to execute query fragment: {0}")]
+    Execute(String),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QueryFragment {
+    pub table: String,
+    pub files: Vec<String>,
+    pub projection: Vec<usize>,
+    pub ops: Vec<WireOperator>,
+    pub output_schema: Vec<u8>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum WireOperator {
+    Filter {
+        predicate: pylon_expr::serde::WireExpr,
+    },
+    Project {
+        exprs: Vec<pylon_expr::serde::WireExpr>,
+        schema: Vec<u8>,
+    },
+}
+
+pub fn encode_fragment(
+    pipeline: &Pipeline,
+    files: &[String],
+) -> std::result::Result<Vec<u8>, FragmentError> {
+    if !files.is_empty() {
+        return Err(FragmentError::Encode(
+            "scan files must be derived from the pipeline".to_string(),
+        ));
+    }
+    let files = pipeline
+        .scan
+        .splits
+        .iter()
+        .map(|split| split.describe())
+        .collect::<Vec<_>>();
+    if pipeline.aggregate.is_some() || pipeline.sort.is_some() {
+        return Err(FragmentError::Encode(
+            "remote scan fragments support scan, filter, and project only".to_string(),
+        ));
+    }
+    let ops = pipeline
+        .ops
+        .iter()
+        .map(wire_operator)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    serde_json::to_vec(&QueryFragment {
+        table: pipeline.table.clone(),
+        files: files.to_vec(),
+        projection: pipeline.scan.projection.clone(),
+        ops,
+        output_schema: encode_schema(&pipeline.output_schema)?,
+    })
+    .map_err(|error| FragmentError::Encode(error.to_string()))
+}
+
+pub fn decode_fragment(bytes: &[u8]) -> std::result::Result<QueryFragment, FragmentError> {
+    serde_json::from_slice(bytes).map_err(|error| FragmentError::Decode(error.to_string()))
+}
+
+pub fn execute_fragment(
+    fragment: &QueryFragment,
+    data_dir: &Path,
+) -> std::result::Result<pylon_plan::QueryResult, FragmentError> {
+    let format = ParquetDirFormat::new(data_dir);
+    let pipeline = rebuild_pipeline(fragment, &format)?;
+    let batches = PipelineDriver::default()
+        .run(&pipeline)
+        .map_err(|error| FragmentError::Execute(error.to_string()))?;
+    Ok(pylon_plan::QueryResult {
+        schema: pipeline.output_schema,
+        batches,
+    })
+}
+
+fn rebuild_pipeline(
+    fragment: &QueryFragment,
+    format: &ParquetDirFormat,
+) -> std::result::Result<Pipeline, FragmentError> {
+    let table_schema = format
+        .table_schema(&fragment.table)
+        .map_err(|error| FragmentError::Execute(error.to_string()))?;
+    let scan = format
+        .scan(&fragment.table, Some(&fragment.projection), &[])
+        .map_err(|error| FragmentError::Execute(error.to_string()))?;
+    if scan.projection != fragment.projection {
+        return Err(FragmentError::Decode(
+            "worker scan projection differs from fragment projection".to_string(),
+        ));
+    }
+    let files = scan
+        .splits
+        .iter()
+        .map(|split| split.describe())
+        .collect::<Vec<_>>();
+    if files != fragment.files {
+        return Err(FragmentError::Decode(
+            "worker scan files differ from fragment files".to_string(),
+        ));
+    }
+    let scan_schema = std::sync::Arc::new(
+        table_schema
+            .project(&scan.projection)
+            .map_err(|error| FragmentError::Decode(error.to_string()))?,
+    );
+    let ops = fragment
+        .ops
+        .iter()
+        .map(local_operator)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Pipeline {
+        table: fragment.table.clone(),
+        scan,
+        scan_schema,
+        ops,
+        output_schema: std::sync::Arc::new(decode_schema(&fragment.output_schema)?),
+        limit: None,
+        aggregate: None,
+        post_aggregate_projection: None,
+        sort: None,
+    })
+}
+
+fn wire_operator(operator: &Operator) -> std::result::Result<WireOperator, FragmentError> {
+    match operator {
+        Operator::Filter { predicate } => Ok(WireOperator::Filter {
+            predicate: pylon_expr::serde::WireExpr::try_from(predicate)
+                .map_err(|error| FragmentError::Encode(error.to_string()))?,
+        }),
+        Operator::Project { exprs, schema } => Ok(WireOperator::Project {
+            exprs: exprs
+                .iter()
+                .map(pylon_expr::serde::WireExpr::try_from)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| FragmentError::Encode(error.to_string()))?,
+            schema: encode_schema(schema)?,
+        }),
+    }
+}
+
+fn local_operator(operator: &WireOperator) -> std::result::Result<Operator, FragmentError> {
+    match operator {
+        WireOperator::Filter { predicate } => Ok(Operator::Filter {
+            predicate: Expr::try_from(predicate.clone())
+                .map_err(|error| FragmentError::Decode(error.to_string()))?,
+        }),
+        WireOperator::Project { exprs, schema } => Ok(Operator::Project {
+            exprs: exprs
+                .iter()
+                .map(|expr| Expr::try_from(expr.clone()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| FragmentError::Decode(error.to_string()))?,
+            schema: std::sync::Arc::new(decode_schema(schema)?),
+        }),
+    }
+}
+
+fn encode_schema(schema: &arrow::datatypes::Schema) -> std::result::Result<Vec<u8>, FragmentError> {
+    let mut buffer = Vec::new();
+    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut buffer, schema)
+        .map_err(|error| FragmentError::Encode(error.to_string()))?;
+    writer
+        .finish()
+        .map_err(|error| FragmentError::Encode(error.to_string()))?;
+    Ok(buffer)
+}
+
+fn decode_schema(bytes: &[u8]) -> std::result::Result<arrow::datatypes::Schema, FragmentError> {
+    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+        .map_err(|error| FragmentError::Decode(error.to_string()))?;
+    Ok(reader.schema().as_ref().clone())
+}
 
 fn once_stream<T: Send + 'static>(value: std::result::Result<T, Status>) -> FlightStream<T> {
     Box::pin(futures_util::stream::once(async move { value }))
@@ -35,6 +222,31 @@ pub enum DistributedError {
         #[source]
         source: Status,
     },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoordinatorError {
+    #[error("metadata statements are not supported by the distributed coordinator")]
+    Metadata,
+    #[error("aggregation and ordering are not supported until M2/T3 and M2/T4")]
+    UnsupportedOperator,
+    #[error("catalog error: {0}")]
+    Catalog(String),
+    #[error(transparent)]
+    Plan(#[from] pylon_plan::PlanError),
+    #[error(transparent)]
+    Distributed(#[from] DistributedError),
+    #[error(transparent)]
+    Fragment(#[from] FragmentError),
+}
+
+impl CoordinatorError {
+    pub fn render(&self, sql: &str) -> String {
+        match self {
+            Self::Plan(error) => error.render(sql),
+            other => format!("error: {other}"),
+        }
+    }
 }
 
 pub fn parse_worker_endpoints(value: &str) -> std::result::Result<Vec<String>, DistributedError> {
@@ -59,11 +271,25 @@ fn unreachable(endpoint: &str, source: impl Into<Status>) -> DistributedError {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct SkeletonFlightService;
+fn default_data_dir() -> PathBuf {
+    PathBuf::from(".")
+}
+
+#[derive(Debug)]
+pub struct WorkerService {
+    data_dir: PathBuf,
+}
+
+impl Default for WorkerService {
+    fn default() -> Self {
+        Self {
+            data_dir: default_data_dir(),
+        }
+    }
+}
 
 #[tonic::async_trait]
-impl FlightService for SkeletonFlightService {
+impl FlightService for WorkerService {
     type HandshakeStream = FlightStream<HandshakeResponse>;
     type ListFlightsStream = FlightStream<FlightInfo>;
     type DoGetStream = FlightStream<FlightData>;
@@ -109,7 +335,24 @@ impl FlightService for SkeletonFlightService {
     }
 
     async fn do_get(&self, _request: Request<Ticket>) -> ServiceResult<Self::DoGetStream> {
-        Err(Status::unimplemented("query execution arrives in M2/T2"))
+        let fragment = decode_fragment(&_request.get_ref().ticket)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let data_dir = self.data_dir.clone();
+        let result = tokio::task::spawn_blocking(move || execute_fragment(&fragment, &data_dir))
+            .await
+            .map_err(|source| Status::internal(source.to_string()))?
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let stream = futures_util::stream::iter(
+            result
+                .batches
+                .into_iter()
+                .map(std::result::Result::Ok::<_, arrow_flight::error::FlightError>),
+        );
+        let encoded = arrow_flight::encode::FlightDataEncoderBuilder::new()
+            .with_schema(result.schema)
+            .build(stream);
+        let encoded = encoded.map(|item| item.map_err(tonic::Status::from));
+        Ok(Response::new(Box::pin(encoded) as Self::DoGetStream))
     }
 
     async fn do_put(
@@ -151,7 +394,10 @@ impl FlightService for SkeletonFlightService {
     }
 }
 
-pub async fn serve_worker(address: &str) -> std::result::Result<(), DistributedError> {
+pub async fn serve_worker(
+    address: &str,
+    data_dir: &Path,
+) -> std::result::Result<(), DistributedError> {
     let endpoint =
         address
             .parse::<SocketAddr>()
@@ -161,7 +407,9 @@ pub async fn serve_worker(address: &str) -> std::result::Result<(), DistributedE
     let listener = tokio::net::TcpListener::bind(endpoint)
         .await
         .map_err(|source| unreachable(address, Status::unavailable(source.to_string())))?;
-    let service = FlightServiceServer::new(SkeletonFlightService);
+    let service = FlightServiceServer::new(WorkerService {
+        data_dir: data_dir.to_path_buf(),
+    });
     Server::builder()
         .add_service(service)
         .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
@@ -205,4 +453,60 @@ pub async fn check_topology(value: &str) -> std::result::Result<Vec<String>, Dis
         check_worker(endpoint).await?;
     }
     Ok(endpoints)
+}
+
+pub async fn run_remote_scan(
+    endpoint: &str,
+    fragment: &QueryFragment,
+) -> std::result::Result<pylon_plan::QueryResult, DistributedError> {
+    let channel = Endpoint::from_shared(format!("http://{endpoint}"))
+        .map_err(|source| unreachable(endpoint, Status::invalid_argument(source.to_string())))?
+        .connect()
+        .await
+        .map_err(|source| unreachable(endpoint, Status::unavailable(source.to_string())))?;
+    let mut client = FlightClient::new(channel);
+    let ticket = Ticket {
+        ticket: serde_json::to_vec(fragment)
+            .map_err(|source| unreachable(endpoint, Status::invalid_argument(source.to_string())))?
+            .into(),
+    };
+    let mut response = client
+        .do_get(ticket)
+        .await
+        .map_err(|source| unreachable(endpoint, source))?;
+    let mut schema = None;
+    let mut batches = Vec::new();
+    while let Some(batch) = response
+        .next()
+        .await
+        .transpose()
+        .map_err(|source| unreachable(endpoint, Status::internal(source.to_string())))?
+    {
+        if schema.is_none() {
+            schema = Some(batch.schema());
+        }
+        batches.push(batch);
+    }
+    Ok(pylon_plan::QueryResult {
+        schema: schema.ok_or_else(|| DistributedError::WorkerHealthFailed {
+            endpoint: endpoint.to_string(),
+            source: Status::internal("worker returned no Arrow schema"),
+        })?,
+        batches,
+    })
+}
+
+pub async fn run_remote_query(
+    endpoint: &str,
+    sql: &str,
+    format: &dyn pylon_table::TableFormat,
+) -> std::result::Result<pylon_plan::QueryResult, CoordinatorError> {
+    let pipeline = pylon_plan::plan(sql, format)?;
+    if pipeline.aggregate.is_some() || pipeline.sort.is_some() {
+        return Err(CoordinatorError::UnsupportedOperator);
+    }
+    let fragment = decode_fragment(&encode_fragment(&pipeline, &[])?)?;
+    run_remote_scan(endpoint, &fragment)
+        .await
+        .map_err(CoordinatorError::from)
 }

@@ -27,6 +27,10 @@ struct Cli {
     /// Check the statically configured worker topology, then exit.
     #[arg(long, env = "PYLON_WORKERS", value_name = "ENDPOINTS")]
     check_workers: Option<String>,
+
+    /// Execute remotely on the first configured worker.
+    #[arg(long)]
+    remote: bool,
 }
 
 fn main() -> ExitCode {
@@ -104,6 +108,45 @@ fn main() -> ExitCode {
             }
         };
     }
+    if cli.remote {
+        #[allow(clippy::result_large_err)]
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("create coordinator runtime");
+        let result = runtime.block_on(async {
+            let config = match pylon::CatalogConfig::from_env() {
+                Ok(config) => config,
+                Err(error) => {
+                    return Err(pylon_distributed::CoordinatorError::Catalog(
+                        error.to_string(),
+                    ));
+                }
+            };
+            let format = match config.table_format(&cli.data_dir) {
+                Ok(format) => format,
+                Err(error) => {
+                    return Err(pylon_distributed::CoordinatorError::Catalog(
+                        error.to_string(),
+                    ));
+                }
+            };
+            let workers = std::env::var("PYLON_WORKERS").map_err(|_| {
+                pylon_distributed::DistributedError::InvalidTopology {
+                    topology: "<unset>".to_string(),
+                }
+            })?;
+            let endpoints = pylon_distributed::check_topology(&workers).await?;
+            pylon_distributed::run_remote_query(&endpoints[0], sql, format.as_ref()).await
+        });
+        return match result {
+            Ok(result) => print_query_result(result),
+            Err(error) => {
+                eprintln!("{}", error.render(sql));
+                ExitCode::from(1)
+            }
+        };
+    }
     let parsed = pylon_sql::parse(sql);
     if matches!(
         parsed,
@@ -119,21 +162,33 @@ fn main() -> ExitCode {
         }
     };
     match pylon::output::render_table(&result.schema, &result.batches) {
-        Ok(text) => {
-            let mut stdout = std::io::stdout().lock();
-            if let Err(e) = writeln!(stdout, "{text}") {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    eprintln!("error: failed to write result: {e}");
-                    return ExitCode::from(2);
-                }
-            }
-            ExitCode::SUCCESS
-        }
+        Ok(text) => print_query_text(text),
         Err(err) => {
             eprintln!("error: failed to render result: {err}");
             ExitCode::from(2)
         }
     }
+}
+
+fn print_query_result(result: pylon_plan::QueryResult) -> ExitCode {
+    match pylon::output::render_table(&result.schema, &result.batches) {
+        Ok(text) => print_query_text(text),
+        Err(err) => {
+            eprintln!("error: failed to render result: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn print_query_text(text: String) -> ExitCode {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = writeln!(stdout, "{text}") {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("error: failed to write result: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn execute_metadata_cli(cli: &Cli, sql: &str) -> ExitCode {

@@ -6,12 +6,22 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arrow = { workspace = true }
+pylon-expr = { workspace = true, features = ["serde"] }
+pylon-exec = { workspace = true }
+pylon-plan = { workspace = true }
+pylon-table = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 arrow-flight = { workspace = true }
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 tonic = { workspace = true }
+bytes = "1"
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 
 [dev-dependencies]
+parquet = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
