@@ -1,8 +1,8 @@
 //! 自有 AST。节点都带 [`Span`]，供 planner 等下游在绑定错误里复用位置信息。
 //!
-//! 范围严格跟随 M1 SQL 面（ADR-0001）：SELECT 单表查询（表达式 / WHERE / GROUP BY /
-//! 聚合 / DISTINCT / ORDER BY / LIMIT）+ SHOW TABLES + DESCRIBE。别名、JOIN、子查询、
-//! WITH、HAVING、窗口函数明确不在 AST 里。
+//! 范围严格跟随里程碑 SQL 面（ADR-0001）：SELECT 查询（表达式 / WHERE / GROUP BY /
+//! 聚合 / DISTINCT / ORDER BY / LIMIT / 单层 INNER JOIN 和别名）+ SHOW TABLES +
+//! DESCRIBE。OUTER JOIN、子查询、WITH、HAVING、窗口函数明确不在 AST 里。
 
 /// 源文本中的字节区间 `[start, end)`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,9 @@ pub struct Query {
     /// `SELECT DISTINCT`：`Some` 存在，span 指向 DISTINCT 关键字
     pub distinct: Option<Span>,
     pub items: Vec<SelectItem>,
-    pub from: Ident,
+    pub from: TableRef,
+    /// M3/T1 只保留一层 INNER JOIN；链式 JOIN 由后续 OUTER JOIN 工单扩展
+    pub join: Option<Join>,
     /// WHERE 谓词
     pub selection: Option<Expr>,
     /// GROUP BY 键（空 = 无 GROUP BY，全局聚合留给 planner 判定合法性）
@@ -69,11 +71,12 @@ impl Query {
     /// 从首个投影项（或 DISTINCT 关键字）到最后一个子句末尾的区间，用于语句级
     /// 错误定位。SELECT 关键字本身不计入（AST 不保存它的位置）。
     pub fn span(&self) -> Span {
-        let mut span = self.from.span;
+        let mut span = self.from.span();
         let parts = self
             .distinct
             .into_iter()
             .chain(self.items.iter().map(SelectItem::span))
+            .chain(self.join.iter().map(Join::span))
             .chain(self.selection.iter().map(Expr::span))
             .chain(self.group_by.iter().map(Expr::span))
             .chain(self.order_by.iter().map(|k| k.expr.span()))
@@ -83,6 +86,43 @@ impl Query {
         }
         span
     }
+}
+
+/// FROM 中的表引用。无别名时列仍按原始列名解析；有别名时列名暂不自动限定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRef {
+    pub name: Ident,
+    pub alias: Option<Ident>,
+}
+
+impl TableRef {
+    pub fn span(&self) -> Span {
+        self.alias
+            .as_ref()
+            .map_or(self.name.span, |alias| self.name.span.merge(alias.span))
+    }
+}
+
+/// 显式 `INNER JOIN`；SQL 中的裸 `JOIN` 也归一为 Inner。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub right: TableRef,
+    pub on: Expr,
+}
+
+impl Join {
+    pub fn span(&self) -> Span {
+        let join_span = match self.kind {
+            JoinKind::Inner => Span::new(0, 0),
+        };
+        join_span.merge(self.right.span()).merge(self.on.span())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +168,12 @@ pub struct Limit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Column(Ident),
+    /// `alias.column`；qualifier 在 planner 中绑定到 join 侧
+    QualifiedColumn {
+        qualifier: Ident,
+        name: Ident,
+        span: Span,
+    },
     /// 数值字面量原文（整数或小数），判型与精度处理在 planner
     Number {
         value: String,
@@ -192,6 +238,7 @@ impl Expr {
     pub fn span(&self) -> Span {
         match self {
             Expr::Column(i) => i.span,
+            Expr::QualifiedColumn { span, .. } => *span,
             Expr::Number { span, .. }
             | Expr::String { span, .. }
             | Expr::Bool { span, .. }

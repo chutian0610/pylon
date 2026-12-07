@@ -80,6 +80,76 @@ fn wildcard_selects_all_columns_without_project_op() {
 }
 
 #[test]
+fn inner_join_plans_probe_and_build_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_table(
+        dir.path(),
+        "join_left",
+        FixtureSpec {
+            files: 2,
+            rows_per_file: 10,
+        },
+    )
+    .unwrap();
+    write_fixture_table(
+        dir.path(),
+        "join_right",
+        FixtureSpec {
+            files: 1,
+            rows_per_file: 5,
+        },
+    )
+    .unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    let pipeline = plan(
+        "SELECT l.a FROM join_left l JOIN join_right r ON l.a = r.a",
+        &format,
+    )
+    .unwrap();
+    assert_eq!(pipeline.table, "join_left");
+    assert_eq!(pipeline.build_table, "join_right");
+    let join = pipeline.join.as_ref().unwrap();
+    assert_eq!(join.probe_keys.len(), 1);
+    assert_eq!(join.build_keys.len(), 1);
+    assert!(pipeline.build_scan.is_some());
+    let text = physical_text(
+        "SELECT l.a FROM join_left l JOIN join_right r ON l.a = r.a",
+        &format,
+    );
+    assert!(text.contains("InnerHashJoin"), "{text}");
+}
+
+#[test]
+fn duplicate_unqualified_join_columns_are_ambiguous() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_table(
+        dir.path(),
+        "join_left",
+        FixtureSpec {
+            files: 1,
+            rows_per_file: 1,
+        },
+    )
+    .unwrap();
+    write_fixture_table(
+        dir.path(),
+        "join_right",
+        FixtureSpec {
+            files: 1,
+            rows_per_file: 1,
+        },
+    )
+    .unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    let error = plan(
+        "SELECT a FROM join_left l JOIN join_right r ON l.a = r.a",
+        &format,
+    )
+    .unwrap_err();
+    assert!(matches!(error, PlanError::AmbiguousColumn { .. }));
+}
+
+#[test]
 fn column_names_resolve_case_insensitively_to_schema_name() {
     let (_dir, format) = fixture();
     let p = plan("SELECT A FROM t", &format).unwrap();
@@ -269,6 +339,20 @@ fn type_mismatch_is_a_positional_bind_error() {
         rendered.ends_with("   | SELECT a + b FROM t\n   |        ^^^^^"),
         "{rendered}"
     );
+}
+
+#[test]
+fn join_key_type_mismatch_is_a_positional_bind_error() {
+    let (_dir, format) = fixture();
+    let sql = "SELECT a FROM t x JOIN t y ON x.a = y.b";
+    let err = plan(sql, &format).unwrap_err();
+    assert!(
+        matches!(&err, PlanError::Bind { message, .. }
+            if message.contains("cannot compare Int64 with Utf8")),
+        "{err:?}"
+    );
+    let rendered = err.render(sql);
+    assert!(rendered.contains("line 1, column 31"), "{rendered}");
 }
 
 #[test]

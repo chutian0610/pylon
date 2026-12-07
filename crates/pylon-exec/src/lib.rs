@@ -31,6 +31,7 @@ use arrow::array::ArrayRef;
 use arrow::array::RecordBatch;
 use arrow::compute::concat;
 use arrow::compute::concat_batches;
+use arrow::compute::interleave;
 use arrow::compute::lexsort_to_indices;
 use arrow::compute::take_record_batch;
 use arrow::datatypes::SchemaRef;
@@ -38,10 +39,11 @@ use arrow::datatypes::{DataType, Schema};
 use arrow::row::{RowConverter, SortField};
 use async_channel::Receiver;
 use pylon_expr::{BinaryOp, Expr};
-use pylon_plan::{AggExpr, Operator, Pipeline};
+use pylon_plan::{AggExpr, JoinSpec, Operator, Pipeline};
 use pylon_sql::{AggFunc, Direction};
 
 use pipeline::Sink;
+use pipeline::filter;
 
 /// 一条 Pipeline 的驱动器：持有并行度与 Morsel 目标等执行配置。
 #[derive(Debug, Clone)]
@@ -99,15 +101,17 @@ fn record_failure(failure: &Failure, stop: &AtomicBool, err: ExecError) {
 #[derive(Clone)]
 pub(crate) struct State {
     aggregate: Option<Arc<HashAggregateState>>,
+    join: Option<Arc<HashJoinState>>,
 }
 
 impl State {
-    pub(crate) fn new(pipeline: &Pipeline) -> Self {
+    pub(crate) fn new(pipeline: &Pipeline, join: Option<Arc<HashJoinState>>) -> Self {
         Self {
             aggregate: pipeline
                 .aggregate
                 .as_ref()
                 .map(|spec| Arc::new(HashAggregateState::new(spec))),
+            join,
         }
     }
 
@@ -123,11 +127,163 @@ impl State {
         Ok(())
     }
 
+    #[allow(clippy::result_large_err)]
+    fn join_probe(&self, morsel: &RecordBatch) -> Result<RecordBatch, ExecError> {
+        let join = self
+            .join
+            .as_ref()
+            .ok_or_else(|| ExecError::Internal("join state missing for join pipeline".into()))?;
+        let joined = join.probe(morsel)?;
+        match join.spec.residual.as_ref() {
+            Some(predicate) => filter(predicate, &joined),
+            None => Ok(joined),
+        }
+    }
+
     pub(crate) fn take_aggregate(&self) -> Option<HashAggregateState> {
         self.aggregate
             .as_ref()
             .map(|state| state.snapshot_for_finalize())
     }
+}
+
+type JoinTable = HashMap<Vec<u8>, Vec<(usize, usize)>>;
+
+pub(crate) struct HashJoinState {
+    spec: JoinSpec,
+    converter: RowConverter,
+    build_batches: Vec<RecordBatch>,
+    table: JoinTable,
+}
+
+impl HashJoinState {
+    #[allow(clippy::result_large_err)]
+    fn new(
+        spec: &JoinSpec,
+        build_schema: SchemaRef,
+        build_batches: Vec<RecordBatch>,
+    ) -> Result<Self, ExecError> {
+        let converter = RowConverter::new(
+            spec.build_keys
+                .iter()
+                .map(|key| SortField::new(key.data_type()))
+                .collect(),
+        )
+        .map_err(|err| ExecError::Operator(format!("Join build keys: {err}")))?;
+        let mut table = JoinTable::new();
+        if let Some(batch) = build_batches.first()
+            && batch.schema() != build_schema
+        {
+            return Err(ExecError::Internal(
+                "join build batch schema differs from planned build schema".into(),
+            ));
+        }
+        for (batch_index, batch) in build_batches.iter().enumerate() {
+            let keys = eval_keys(&spec.build_keys, batch, "Join build key")?;
+            let rows = converter
+                .convert_columns(&keys)
+                .map_err(|err| ExecError::Operator(format!("Join build keys: {err}")))?;
+            for row in 0..batch.num_rows() {
+                if keys.iter().any(|key| key.is_null(row)) {
+                    continue;
+                }
+                table
+                    .entry(rows.row(row).data().to_vec())
+                    .or_default()
+                    .push((batch_index, row));
+            }
+        }
+        Ok(Self {
+            spec: spec.clone(),
+            converter,
+            build_batches,
+            table,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn probe(&self, probe: &RecordBatch) -> Result<RecordBatch, ExecError> {
+        if probe.num_rows() == 0 {
+            return empty_batch(self.spec.schema.clone());
+        }
+        let keys = eval_keys(&self.spec.probe_keys, probe, "Join probe key")?;
+        let rows = self
+            .converter
+            .convert_columns(&keys)
+            .map_err(|err| ExecError::Operator(format!("Join probe keys: {err}")))?;
+        let mut matches = Vec::new();
+        for probe_row in 0..probe.num_rows() {
+            if keys.iter().any(|key| key.is_null(probe_row)) {
+                continue;
+            }
+            let key = rows.row(probe_row).data().to_vec();
+            if let Some(build_rows) = self.table.get(&key) {
+                for (build_batch, build_row) in build_rows {
+                    matches.push((probe_row, *build_batch, *build_row));
+                }
+            }
+        }
+        if matches.is_empty() {
+            return empty_batch(self.spec.schema.clone());
+        }
+        let probe_width = probe.num_columns();
+        let mut columns = Vec::with_capacity(self.spec.schema.fields().len());
+        for output_index in 0..self.spec.schema.fields().len() {
+            let sources: Vec<&dyn arrow::array::Array> = if output_index < probe_width {
+                vec![probe.column(output_index).as_ref()]
+            } else {
+                let build_index = output_index - probe_width;
+                let mut sources = Vec::with_capacity(self.build_batches.len());
+                sources.extend(
+                    self.build_batches
+                        .iter()
+                        .map(|batch| batch.column(build_index).as_ref()),
+                );
+                sources
+            };
+            let indices = matches
+                .iter()
+                .map(|(probe_row, build_batch, build_row)| {
+                    if output_index < probe_width {
+                        (0, *probe_row)
+                    } else {
+                        (*build_batch, *build_row)
+                    }
+                })
+                .collect::<Vec<_>>();
+            columns.push(
+                interleave(&sources, &indices)
+                    .map_err(|err| ExecError::Operator(format!("Join output: {err}")))?,
+            );
+        }
+        RecordBatch::try_new(self.spec.schema.clone(), columns)
+            .map_err(|err| ExecError::Operator(format!("Join output: {err}")))
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn eval_keys(
+    keys: &[Expr],
+    batch: &RecordBatch,
+    context: &'static str,
+) -> Result<Vec<ArrayRef>, ExecError> {
+    keys.iter()
+        .map(|key| {
+            pylon_expr::eval(key, batch)
+                .map_err(|err| ExecError::Operator(format!("{context}: {err}")))
+        })
+        .collect()
+}
+
+#[allow(clippy::result_large_err)]
+fn empty_batch(schema: SchemaRef) -> Result<RecordBatch, ExecError> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| arrow::array::new_null_array(field.data_type(), 0) as ArrayRef)
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(schema, columns)
+        .map_err(|err| ExecError::Operator(format!("Join output: {err}")))
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd)]
@@ -674,11 +830,115 @@ impl HashAggregateState {
 }
 
 impl PipelineDriver {
+    #[allow(clippy::result_large_err)]
+    fn collect_build_batches(
+        &self,
+        splits: &[Box<dyn pylon_table::ScanSplit>],
+    ) -> Result<Vec<RecordBatch>, ExecError> {
+        if splits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(self.io_threads.max(1))
+            .thread_name("pylon-join-io")
+            .enable_all()
+            .build()
+            .map_err(|err| ExecError::Internal(format!("failed to start IO runtime: {err}")))?;
+        let (tx, rx) = async_channel::bounded::<RecordBatch>(self.queue_depth.max(1));
+        let failure: Failure = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = source::MorselConfig {
+            rows: self.morsel_rows,
+            bytes: self.morsel_bytes,
+        };
+        let tasks = splits
+            .iter()
+            .map(|split| {
+                let tx = tx.clone();
+                let failure = failure.clone();
+                let stop = stop.clone();
+                let split_desc = split.describe();
+                let open = split.open(self.morsel_rows);
+                runtime.spawn(async move {
+                    if let Err(err) = source::pump(open, config, &tx, &stop).await {
+                        record_failure(
+                            &failure,
+                            &stop,
+                            ExecError::Scan {
+                                split: split_desc,
+                                source: err,
+                            },
+                        );
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(tx);
+        let mut batches = Vec::new();
+        runtime.block_on(async {
+            while let Ok(batch) = rx.recv().await {
+                batches.push(batch);
+            }
+        });
+        runtime.block_on(async {
+            for task in tasks {
+                if task.await.is_err() {
+                    record_failure(
+                        &failure,
+                        &stop,
+                        ExecError::Internal("IO task panicked".into()),
+                    );
+                }
+            }
+        });
+        drop(runtime);
+        if let Some(err) = failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Err(err);
+        }
+        Ok(batches)
+    }
+
     /// 同步驱动一条 Pipeline，返回结果 Morsel 列表（顺序不保证）。
     ///
     /// 内部自建 tokio runtime 承担 IO，并派生专用计算线程；调用方无需在异步上下文中。
     #[allow(clippy::result_large_err)]
     pub fn run(&self, pipeline: &Pipeline) -> Result<Vec<RecordBatch>, ExecError> {
+        let Some(join_spec) = &pipeline.join else {
+            return self.run_linear(pipeline);
+        };
+        if pipeline.limit == Some(0) || pipeline.scan.splits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(build_scan) = &pipeline.build_scan else {
+            return Err(ExecError::Internal("join build scan missing".into()));
+        };
+        if build_scan.splits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let build_batches = self.collect_build_batches(&build_scan.splits)?;
+        let build_schema = pipeline
+            .build_schema
+            .clone()
+            .ok_or_else(|| ExecError::Internal("join build schema missing".into()))?;
+        let join = Arc::new(HashJoinState::new(join_spec, build_schema, build_batches)?);
+        self.run_linear_with_join(pipeline, Some(join))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_linear(&self, pipeline: &Pipeline) -> Result<Vec<RecordBatch>, ExecError> {
+        self.run_linear_with_join(pipeline, None)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_linear_with_join(
+        &self,
+        pipeline: &Pipeline,
+        join: Option<Arc<HashJoinState>>,
+    ) -> Result<Vec<RecordBatch>, ExecError> {
         if pipeline.limit == Some(0) || pipeline.scan.splits.is_empty() {
             return Ok(Vec::new());
         }
@@ -728,8 +988,8 @@ impl PipelineDriver {
 
         // ---- 计算侧：固定数量的专用线程 ----
         let ops: Arc<[Operator]> = pipeline.ops.clone().into();
-        let state = State::new(pipeline);
-        let barrier = state.is_barrier() || pipeline.sort.is_some();
+        let state = State::new(pipeline, join);
+        let barrier = state.is_barrier() || state.join.is_some() || pipeline.sort.is_some();
         let sink = Arc::new(Sink::new(if barrier { None } else { pipeline.limit }));
         let mut workers = Vec::with_capacity(self.compute_threads.max(1));
         for i in 0..self.compute_threads.max(1) {
@@ -796,6 +1056,7 @@ impl PipelineDriver {
                 batches = batches
                     .into_iter()
                     .map(|batch| {
+                        #[allow(clippy::result_large_err)]
                         pipeline::eval(
                             &Operator::Project {
                                 exprs: exprs.clone(),
@@ -838,6 +1099,15 @@ fn compute_loop(
         let Ok(mut morsel) = rx.recv_blocking() else {
             break;
         };
+        if state.join.is_some() {
+            morsel = match state.join_probe(&morsel) {
+                Ok(joined) => joined,
+                Err(err) => {
+                    record_failure(failure, stop, err);
+                    return;
+                }
+            };
+        }
         for op in ops {
             match pipeline::eval(op, &morsel) {
                 Ok(next) => morsel = next,

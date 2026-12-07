@@ -1,5 +1,6 @@
 //! 优化规则（M1/T3 三条）：常量折叠、投影裁剪、谓词下推。全部是
-//! `Arc<LogicalPlan>` 上的纯函数；单表树（无 JOIN）是它们可以简洁的前提。
+//! `Arc<LogicalPlan>` 上的纯函数；JOIN 只先做常量折叠，列裁剪/谓词下推在
+//! 双输入计划上的重写留给后续 JOIN 深化工单。
 //!
 //! 顺序：折叠（date/interval 谓词化为可下推的简单比较）→ 裁剪（Scan 只读被引用
 //! 的列）→ 下推（可下推的合取项进入 `Scan.filters` 提示，残差 Filter 保留行级
@@ -17,6 +18,9 @@ use crate::logical::{LogicalPlan, NamedExpr};
 /// 依次应用三条规则。
 pub fn optimize(plan: LogicalPlan) -> LogicalPlan {
     let plan = fold_constants(plan);
+    if crate::logical::subtree_has_join(&plan) {
+        return plan;
+    }
     let plan = prune_columns(plan);
     pushdown_predicates(plan)
 }
@@ -26,6 +30,23 @@ pub fn optimize(plan: LogicalPlan) -> LogicalPlan {
 pub fn fold_constants(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         LogicalPlan::Scan { .. } => plan,
+        LogicalPlan::Join {
+            probe_keys,
+            build_keys,
+            residual,
+            schema,
+            span,
+            left,
+            right,
+        } => LogicalPlan::Join {
+            probe_keys: probe_keys.iter().map(fold).collect(),
+            build_keys: build_keys.iter().map(fold).collect(),
+            residual: residual.map(|expr| fold(&expr)),
+            schema,
+            span,
+            left: Arc::new(fold_constants((*left).clone())),
+            right: Arc::new(fold_constants((*right).clone())),
+        },
         LogicalPlan::Filter { predicate, input } => LogicalPlan::Filter {
             predicate: fold(&predicate),
             input: Arc::new(fold_constants((*input).clone())),
@@ -166,6 +187,7 @@ fn collect_scan_needed(
         LogicalPlan::Limit { input, .. } => {
             collect_scan_needed(input, required, scan_needed);
         }
+        LogicalPlan::Join { .. } => unreachable!("JOIN bypasses projection pruning"),
     }
 }
 
@@ -264,6 +286,7 @@ fn remap_plan(plan: &LogicalPlan, needed: &BTreeSet<usize>) -> LogicalPlan {
             n: *n,
             input: Arc::new(remap_plan(input, needed)),
         },
+        LogicalPlan::Join { .. } => unreachable!("JOIN bypasses projection pruning"),
     }
 }
 
@@ -429,6 +452,7 @@ fn rebuild_with_children(
             span,
             input: Arc::new(recurse((*input).clone())),
         },
+        LogicalPlan::Join { .. } => unreachable!("JOIN bypasses predicate pushdown"),
         LogicalPlan::Limit { n, input } => LogicalPlan::Limit {
             n,
             input: Arc::new(recurse((*input).clone())),
