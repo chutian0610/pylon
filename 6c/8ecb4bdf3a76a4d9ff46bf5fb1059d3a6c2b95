@@ -1,0 +1,69 @@
+docs/benchmarks/m2-sf1.md
+  s_a288d4d9a3ae70::t_a142d968e68ada 1-2,4-12
+  s_a288d4d9a3ae70::t_4eba4e265e44cc 3,13
+crates/pylon/tests/cli.rs
+  s_a288d4d9a3ae70::t_19ac2b46d40764 1074-1113
+README.md
+  s_a288d4d9a3ae70::t_9157442dd0fd04 152-189
+scripts/generate_sf1_parquet.py
+  s_a288d4d9a3ae70::t_d0451d095f2ae6 1-121
+crates/pylon/src/main.rs
+  s_a288d4d9a3ae70::t_8e8e60675de1ee 39-43
+  s_a288d4d9a3ae70::t_3c1db6212ed6ec 38
+  s_a288d4d9a3ae70::t_b0f1c9143536e1 27-29
+scripts/run_m2_acceptance.sh
+  s_a288d4d9a3ae70::t_43df22e4921e06 87
+  s_a288d4d9a3ae70::t_02248604dbe6e6 155
+  s_a288d4d9a3ae70::t_7d48653e7114c4 1-61,63-66,68-73,75-86,88-92,105,119-154,156-167,169-171,173-228
+  s_a288d4d9a3ae70::t_8e09a6bd2ed35b 67,74
+  s_a288d4d9a3ae70::t_50eac5aa8a72a8 62
+  s_a288d4d9a3ae70::t_a58d88953bd594 93,98,101-104,106-118
+  s_a288d4d9a3ae70::t_175bebeb4814b6 168,172
+  s_a288d4d9a3ae70::t_1ac0dad8696a64 94-97,99-100
+crates/pylon-exec/src/lib.rs
+  s_a288d4d9a3ae70::t_f31e23187199f2 1192-1199
+  s_a288d4d9a3ae70::t_1a5e130d78e5a1 983-984
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6c8ecb4bdf3a76a4d9ff46bf5fb1059d3a6c2b95",
+  "prompts": {},
+  "sessions": {
+    "s_a288d4d9a3ae70": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24f17-90eb-7b43-b937-5a8457020d94",
+        "model": "zhipu/glm-5.3-flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_02248604dbe6e6": 13,
+    "t_10edd031c713fa": 13,
+    "t_175bebeb4814b6": 13,
+    "t_19ac2b46d40764": 13,
+    "t_1a5e130d78e5a1": 13,
+    "t_1ac0dad8696a64": 13,
+    "t_28a25b5d1c26d4": 13,
+    "t_3c1db6212ed6ec": 13,
+    "t_43df22e4921e06": 13,
+    "t_4eba4e265e44cc": 13,
+    "t_50eac5aa8a72a8": 13,
+    "t_7b9d8ac2196b37": 13,
+    "t_7d48653e7114c4": 13,
+    "t_8c6fa42e707240": 13,
+    "t_8e09a6bd2ed35b": 13,
+    "t_8e8e60675de1ee": 13,
+    "t_9157442dd0fd04": 13,
+    "t_a142d968e68ada": 13,
+    "t_a58d88953bd594": 13,
+    "t_a855e3eb380f42": 13,
+    "t_b0f1c9143536e1": 13,
+    "t_d0451d095f2ae6": 13,
+    "t_d1112b0423f6e4": 13,
+    "t_eb8e82a3f1dff7": 13,
+    "t_f31e23187199f2": 13
+  }
+}
