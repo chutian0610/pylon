@@ -34,8 +34,10 @@ use arrow::compute::concat_batches;
 use arrow::compute::lexsort_to_indices;
 use arrow::compute::take_record_batch;
 use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Schema};
 use arrow::row::{RowConverter, SortField};
 use async_channel::Receiver;
+use pylon_expr::{BinaryOp, Expr};
 use pylon_plan::{AggExpr, Operator, Pipeline};
 use pylon_sql::{AggFunc, Direction};
 
@@ -853,5 +855,398 @@ fn compute_loop(
             stop.store(true, Ordering::Release);
             return;
         }
+    }
+}
+
+/// Partial aggregate 输出的中间列名。
+const PARTIAL_COUNT_COLUMN: &str = "pylon_count";
+const PARTIAL_SUM_COLUMN: &str = "pylon_sum";
+const PARTIAL_MIN_COLUMN: &str = "pylon_min";
+const PARTIAL_MAX_COLUMN: &str = "pylon_max";
+const PARTIAL_AVG_SUM_COLUMN: &str = "pylon_avg_sum";
+const PARTIAL_AVG_COUNT_COLUMN: &str = "pylon_avg_count";
+
+/// Partial aggregate 输出的中间 schema：keys 原样在前，聚合输出展开为中间列。
+pub fn partial_aggregate_schema(spec: &pylon_plan::AggregateSpec) -> arrow::datatypes::SchemaRef {
+    let mut fields = spec
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            arrow::datatypes::Field::new(format!("pylon_key_{index}"), key.data_type(), true)
+        })
+        .collect::<Vec<_>>();
+    for agg in &spec.aggs {
+        match agg.func {
+            AggFunc::Count => fields.push(arrow::datatypes::Field::new(
+                PARTIAL_COUNT_COLUMN,
+                DataType::Int64,
+                true,
+            )),
+            AggFunc::Sum => fields.push(arrow::datatypes::Field::new(
+                PARTIAL_SUM_COLUMN,
+                agg.data_type.clone(),
+                true,
+            )),
+            AggFunc::Min => fields.push(arrow::datatypes::Field::new(
+                PARTIAL_MIN_COLUMN,
+                agg.data_type.clone(),
+                true,
+            )),
+            AggFunc::Max => fields.push(arrow::datatypes::Field::new(
+                PARTIAL_MAX_COLUMN,
+                agg.data_type.clone(),
+                true,
+            )),
+            AggFunc::Avg => {
+                let sum_type = avg_sum_type(agg);
+                fields.push(arrow::datatypes::Field::new(
+                    PARTIAL_AVG_SUM_COLUMN,
+                    sum_type,
+                    true,
+                ));
+                fields.push(arrow::datatypes::Field::new(
+                    PARTIAL_AVG_COUNT_COLUMN,
+                    DataType::Int64,
+                    true,
+                ));
+            }
+        }
+    }
+    Arc::new(Schema::new(fields))
+}
+
+fn avg_sum_type(agg: &AggExpr) -> DataType {
+    agg.arg
+        .as_ref()
+        .map_or(DataType::Null, |arg| arg.data_type())
+}
+
+/// 执行 partial aggregate 并输出中间 schema。
+#[allow(clippy::result_large_err)]
+pub fn execute_partial_aggregate(
+    mut pipeline: Pipeline,
+    spec: &pylon_plan::AggregateSpec,
+    driver: &PipelineDriver,
+) -> Result<Vec<RecordBatch>, ExecError> {
+    pipeline.aggregate = Some(partial_aggregate_spec(spec));
+    pipeline.output_schema = partial_aggregate_schema(spec);
+    pipeline.post_aggregate_projection = None;
+    driver.run(&pipeline)
+}
+
+pub fn partial_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> pylon_plan::AggregateSpec {
+    let mut aggs = Vec::new();
+    for agg in &spec.aggs {
+        match agg.func {
+            AggFunc::Count => aggs.push(AggExpr {
+                func: AggFunc::Count,
+                arg: None,
+                name: PARTIAL_COUNT_COLUMN.to_string(),
+                data_type: DataType::Int64,
+            }),
+            AggFunc::Sum => aggs.push(AggExpr {
+                func: AggFunc::Sum,
+                arg: agg.arg.clone(),
+                name: PARTIAL_SUM_COLUMN.to_string(),
+                data_type: agg.data_type.clone(),
+            }),
+            AggFunc::Min => aggs.push(AggExpr {
+                func: AggFunc::Min,
+                arg: agg.arg.clone(),
+                name: PARTIAL_MIN_COLUMN.to_string(),
+                data_type: agg.data_type.clone(),
+            }),
+            AggFunc::Max => aggs.push(AggExpr {
+                func: AggFunc::Max,
+                arg: agg.arg.clone(),
+                name: PARTIAL_MAX_COLUMN.to_string(),
+                data_type: agg.data_type.clone(),
+            }),
+            AggFunc::Avg => {
+                aggs.push(AggExpr {
+                    func: AggFunc::Sum,
+                    arg: agg.arg.clone(),
+                    name: PARTIAL_AVG_SUM_COLUMN.to_string(),
+                    data_type: avg_sum_type(agg),
+                });
+                aggs.push(AggExpr {
+                    func: AggFunc::Count,
+                    arg: agg.arg.clone(),
+                    name: PARTIAL_AVG_COUNT_COLUMN.to_string(),
+                    data_type: DataType::Int64,
+                });
+            }
+        }
+    }
+    let mut keys = Vec::with_capacity(spec.keys.len());
+    for (index, key) in spec.keys.iter().enumerate() {
+        keys.push(Expr::column(
+            index,
+            &format!("pylon_key_{index}"),
+            key.data_type(),
+        ));
+    }
+    pylon_plan::AggregateSpec {
+        keys,
+        aggs,
+        schema: partial_aggregate_schema(spec),
+    }
+}
+
+/// 合并 partial aggregate 中间批次为最终结果。
+#[allow(clippy::result_large_err)]
+pub fn merge_partial_aggregate(
+    spec: &pylon_plan::AggregateSpec,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<RecordBatch>, ExecError> {
+    let merge = merge_aggregate_spec(spec);
+    let state = HashAggregateState::new(&merge.spec);
+    for batch in &batches {
+        state.update(batch)?;
+    }
+    let snapshot = snapshot_for_finalize(&state);
+    let mut result = snapshot.finalize()?;
+    if let Some((exprs, schema)) = &merge.post_projection {
+        result = result
+            .into_iter()
+            .map(|batch| {
+                pipeline::eval(
+                    &Operator::Project {
+                        exprs: exprs.clone(),
+                        schema: schema.clone(),
+                    },
+                    &batch,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(result)
+}
+
+fn snapshot_for_finalize(state: &HashAggregateState) -> HashAggregateState {
+    let groups = state
+        .groups
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    HashAggregateState {
+        arg_types: state.arg_types.clone(),
+        spec: state.spec.clone(),
+        groups: Mutex::new(groups),
+    }
+}
+
+struct MergeAggregate {
+    spec: pylon_plan::AggregateSpec,
+    post_projection: Option<(Vec<Expr>, SchemaRef)>,
+}
+
+/// 由 final spec 构造对 partial 中间 schema 的 merge spec。
+fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
+    let keys = spec
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| Expr::column(index, &format!("pylon_key_{index}"), key.data_type()))
+        .collect::<Vec<_>>();
+    let mut merge_aggs = Vec::new();
+    let mut column = spec.keys.len();
+    let mut needs_avg_projection = false;
+    for agg in &spec.aggs {
+        match agg.func {
+            AggFunc::Count => {
+                merge_aggs.push(AggExpr {
+                    func: AggFunc::Sum,
+                    arg: Some(Expr::column(column, PARTIAL_COUNT_COLUMN, DataType::Int64)),
+                    name: agg.name.clone(),
+                    data_type: DataType::Int64,
+                });
+                column += 1;
+            }
+            AggFunc::Sum => {
+                merge_aggs.push(AggExpr {
+                    func: AggFunc::Sum,
+                    arg: Some(Expr::column(
+                        column,
+                        PARTIAL_SUM_COLUMN,
+                        agg.data_type.clone(),
+                    )),
+                    name: agg.name.clone(),
+                    data_type: agg.data_type.clone(),
+                });
+                column += 1;
+            }
+            AggFunc::Min => {
+                merge_aggs.push(AggExpr {
+                    func: AggFunc::Min,
+                    arg: Some(Expr::column(
+                        column,
+                        PARTIAL_MIN_COLUMN,
+                        agg.data_type.clone(),
+                    )),
+                    name: agg.name.clone(),
+                    data_type: agg.data_type.clone(),
+                });
+                column += 1;
+            }
+            AggFunc::Max => {
+                merge_aggs.push(AggExpr {
+                    func: AggFunc::Max,
+                    arg: Some(Expr::column(
+                        column,
+                        PARTIAL_MAX_COLUMN,
+                        agg.data_type.clone(),
+                    )),
+                    name: agg.name.clone(),
+                    data_type: agg.data_type.clone(),
+                });
+                column += 1;
+            }
+            AggFunc::Avg => {
+                merge_aggs.push(AggExpr {
+                    func: AggFunc::Sum,
+                    arg: Some(Expr::column(
+                        column,
+                        PARTIAL_AVG_SUM_COLUMN,
+                        avg_sum_type(agg),
+                    )),
+                    name: format!("{PARTIAL_AVG_SUM_COLUMN}_merged"),
+                    data_type: avg_sum_type(agg),
+                });
+                merge_aggs.push(AggExpr {
+                    func: AggFunc::Sum,
+                    arg: Some(Expr::column(
+                        column + 1,
+                        PARTIAL_AVG_COUNT_COLUMN,
+                        DataType::Int64,
+                    )),
+                    name: format!("{PARTIAL_AVG_COUNT_COLUMN}_merged"),
+                    data_type: DataType::Int64,
+                });
+                needs_avg_projection = true;
+                column += 2;
+            }
+        }
+    }
+    let mut schema_fields = spec
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            arrow::datatypes::Field::new(format!("pylon_key_{index}"), key.data_type(), true)
+        })
+        .collect::<Vec<_>>();
+    for agg in &merge_aggs {
+        schema_fields.push(arrow::datatypes::Field::new(
+            agg.name.clone(),
+            agg.data_type.clone(),
+            true,
+        ));
+    }
+    let merge_schema = Arc::new(Schema::new(schema_fields));
+    let post_projection = if needs_avg_projection {
+        let mut exprs = Vec::new();
+        for (index, key) in spec.keys.iter().enumerate() {
+            exprs.push(Expr::column(
+                index,
+                &format!("pylon_key_{index}"),
+                key.data_type(),
+            ));
+        }
+        let mut merge_column = spec.keys.len();
+        for agg in &spec.aggs {
+            match agg.func {
+                AggFunc::Avg => {
+                    let sum_column = merge_column;
+                    let count_column = merge_column + 1;
+                    let sum_type = avg_sum_type(agg);
+                    let sum_expr = Expr::column(
+                        sum_column,
+                        format!("{PARTIAL_AVG_SUM_COLUMN}_merged").as_str(),
+                        sum_type.clone(),
+                    );
+                    let count_expr = Expr::column(
+                        count_column,
+                        format!("{PARTIAL_AVG_COUNT_COLUMN}_merged").as_str(),
+                        DataType::Int64,
+                    );
+                    let sum_as_f64 = match sum_type {
+                        DataType::Float64 => sum_expr,
+                        DataType::Int64 => Expr::Cast {
+                            expr: Box::new(sum_expr),
+                            to: DataType::Float64,
+                        },
+                        DataType::Decimal128(..) => Expr::Cast {
+                            expr: Box::new(sum_expr),
+                            to: DataType::Float64,
+                        },
+                        _ => sum_expr,
+                    };
+                    let count_as_f64 = Expr::Cast {
+                        expr: Box::new(count_expr),
+                        to: DataType::Float64,
+                    };
+                    let divided = Expr::Binary {
+                        op: BinaryOp::Div,
+                        left: Box::new(sum_as_f64),
+                        right: Box::new(count_as_f64),
+                        data_type: DataType::Float64,
+                    };
+                    exprs.push(divided);
+                    merge_column += 2;
+                }
+                _ => {
+                    exprs.push(Expr::column(
+                        merge_column,
+                        agg.name.as_str(),
+                        agg.data_type.clone(),
+                    ));
+                    merge_column += 1;
+                }
+            }
+        }
+        let output_fields = spec
+            .keys
+            .iter()
+            .map(|key| arrow::datatypes::Field::new("placeholder", key.data_type(), true))
+            .collect::<Vec<_>>();
+        let output_fields = output_fields
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut field)| {
+                field = arrow::datatypes::Field::new(
+                    spec.keys
+                        .get(index)
+                        .and_then(|key| match key {
+                            Expr::Column { name, .. } => Some(name.to_string()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| format!("key_{index}")),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                );
+                field
+            })
+            .collect::<Vec<_>>();
+        let mut output_all = output_fields;
+        for agg in &spec.aggs {
+            output_all.push(arrow::datatypes::Field::new(
+                agg.name.clone(),
+                agg.data_type.clone(),
+                true,
+            ));
+        }
+        Some((exprs, Arc::new(Schema::new(output_all)) as SchemaRef))
+    } else {
+        None
+    };
+    MergeAggregate {
+        spec: pylon_plan::AggregateSpec {
+            keys,
+            aggs: merge_aggs,
+            schema: merge_schema,
+        },
+        post_projection,
     }
 }

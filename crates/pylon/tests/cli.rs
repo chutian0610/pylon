@@ -1011,3 +1011,63 @@ fn explain_syntax_error_is_positional() {
         .unwrap();
     assert_user_error(&out, &["syntax error:", "line 1, column 8"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_remote_group_by_matches_local_and_one_worker() {
+    let dir = fixture(SPEC);
+    let sql = "SELECT a, COUNT(*), SUM(c), MIN(a), MAX(a) FROM t GROUP BY a";
+    let local_sql = sql.to_string();
+    let local_data_dir = dir.path().to_path_buf();
+    #[allow(clippy::result_large_err)]
+    let local = tokio::task::spawn_blocking(move || run_query(&local_sql, &local_data_dir))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let endpoint_1 = "127.0.0.1:50055".to_string();
+    let endpoint_2 = "127.0.0.1:50056".to_string();
+    let data_dir_1 = dir.path().to_path_buf();
+    let data_dir_2 = dir.path().to_path_buf();
+    let worker_1_endpoint = endpoint_1.clone();
+    let worker_2_endpoint = endpoint_2.clone();
+    let worker_1 = tokio::spawn(async move {
+        serve_worker(&worker_1_endpoint, &data_dir_1)
+            .await
+            .expect("worker 1 should serve until cancelled");
+    });
+    let worker_2 = tokio::spawn(async move {
+        serve_worker(&worker_2_endpoint, &data_dir_2)
+            .await
+            .expect("worker 2 should serve until cancelled");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let format = pylon::CatalogConfig::ParquetDir
+        .table_format(dir.path())
+        .unwrap();
+    let endpoints = vec![endpoint_1.clone(), endpoint_2.clone()];
+    let sql = sql.to_string();
+    let remote = pylon_distributed::run_distributed_query(&endpoints, &sql, format.as_ref())
+        .await
+        .unwrap();
+    worker_1.abort();
+    worker_2.abort();
+
+    assert_eq!(local.schema, remote.schema);
+    let local_rows = normalized_sorted(query_result_rows(&local));
+    let remote_rows = normalized_sorted(plan_query_result_rows(&remote));
+    assert_eq!(local_rows, remote_rows);
+
+    if let Some(duckdb) = duckdb_binary() {
+        let glob = dir.path().join("t").join("*.parquet");
+        let glob = glob.to_str().unwrap();
+        let duck_rows = duckdb_rows(
+            &duckdb,
+            &format!(
+                "SELECT a, COUNT(*), SUM(c), MIN(a), MAX(a) FROM read_parquet('{glob}') GROUP BY a"
+            ),
+        );
+        assert_eq!(remote_rows, normalized_sorted(duck_rows));
+    } else if std::env::var_os("PYLON_REQUIRE_DUCKDB").is_some() {
+        panic!("PYLON_REQUIRE_DUCKDB is set but duckdb was not found");
+    }
+}
