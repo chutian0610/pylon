@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/cargo.sh fmt --all -- --check
+      - run: ./scripts/cargo.sh clippy --workspace --all-targets -- -D warnings
+      - run: ./scripts/cargo.sh test --workspace

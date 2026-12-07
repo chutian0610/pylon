@@ -7,7 +7,7 @@ scale 更强。
 
 ## 当前状态
 
-**M1 验收收口中（#9）。** 首条端到端弹道（M1/T1，#2）已落地，SQL 文本进、Arrow 结果出的
+**M1 已收口（#9，PR #13）。** 首条端到端弹道（M1/T1，#2）已落地，SQL 文本进、Arrow 结果出的
 规格级接缝自第一天贯通：
 
 ```
@@ -88,12 +88,21 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 - Python 虚拟环境 `.venv`，包含 `pyiceberg`、`pyarrow`、`duckdb`
 - 仓库根目录 `.env` 提供 `PYLON_MINIO_PASSWORD`
 
+常规 Cargo 检查使用项目级缓存入口；TPC-H 与 M1 验收入口会先执行环境预检：
+
+```bash
+./scripts/cargo.sh fmt --all -- --check
+./scripts/cargo.sh clippy --workspace --all-targets -- -D warnings
+./scripts/cargo.sh test --workspace
+./scripts/check_env.sh
+```
+
 ### 本地 SQL 快速验证
 
 先构建 CLI，再用任意包含 `<table>/*.parquet` 的目录查询：
 
 ```bash
-cargo build -p pylon
+./scripts/cargo.sh build -p pylon
 ./target/debug/pylon --data-dir <data-dir> "SELECT a, b FROM t LIMIT 10"
 ```
 
@@ -138,5 +147,5 @@ Q1/Q6 对拍。运行前需要本仓库根目录存在 `.venv`（含 `pyiceberg`
 
 ```bash
 PYLON_ICEBERG_S3_ENDPOINT=http://<host-ip>:9000 \
-  .venv/bin/python scripts/run_tpch_acceptance.sh
+  bash scripts/run_tpch_acceptance.sh
 ```
