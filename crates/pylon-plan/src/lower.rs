@@ -523,30 +523,8 @@ fn bind_aggregates_only(
             || bind_agg_subtree(high, keys, aggs, agg_asts, key_asts),
         ),
         Ast::Column { .. } => unreachable!("由上层 bind_agg_subtree 处理"),
-        // 字面量原样（date/interval/number 等无需 schema 上下文）
-        ast if is_literal_ast(ast) => literal_ast(ast),
-        other => Err(PlanError::Bind {
-            span: other.span(),
-            message: "expression is not valid in an aggregated SELECT list".into(),
-        }),
+        other => bind_expr(other, &Arc::new(Schema::empty())),
     }
-}
-
-fn is_literal_ast(ast: &Ast) -> bool {
-    matches!(
-        ast,
-        Ast::Number { .. }
-            | Ast::String { .. }
-            | Ast::Bool { .. }
-            | Ast::Null(_)
-            | Ast::Date { .. }
-            | Ast::Interval { .. }
-    )
-}
-
-fn literal_ast(ast: &Ast) -> Result<Expr, PlanError> {
-    let schema = Arc::new(Schema::empty());
-    bind_expr(ast, &schema)
 }
 
 fn map_op(op: pylon_sql::BinaryOp) -> pylon_expr::BinaryOp {

@@ -133,6 +133,21 @@ pub fn comparison_common_type(l: &DataType, r: &DataType) -> Result<Coercion, St
                 result: Float64,
             });
         }
+        if let (Decimal128(p1, s1), Decimal128(p2, s2)) = (l, r) {
+            let scale = (*s1).max(*s2);
+            let integer_digits = i16::from(*p1)
+                .saturating_sub(i16::from(*s1))
+                .max(i16::from(*p2).saturating_sub(i16::from(*s2)));
+            let precision = (integer_digits + i16::from(scale)).min(i16::from(MAX_PRECISION));
+            let common_type = Decimal128(precision as u8, scale);
+            let cast_left = (l != &common_type).then_some(common_type.clone());
+            let cast_right = (r != &common_type).then_some(common_type.clone());
+            return Ok(Coercion {
+                left: cast_left,
+                right: cast_right,
+                result: common_type,
+            });
+        }
         if let (Int64, Decimal128(..)) | (Decimal128(..), Int64) = (l, r) {
             let decimal_int = Decimal128(19, 0);
             let (cast_l, cast_r) = if l == &Int64 {

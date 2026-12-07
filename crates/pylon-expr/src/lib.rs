@@ -19,7 +19,7 @@ use arrow::datatypes::DataType;
 use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
 
 pub use coerce::{arithmetic_result_type, comparison_common_type};
-pub use eval::eval;
+pub use eval::{eval, eval_with_schema};
 pub use fold::fold;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

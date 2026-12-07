@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use arrow::array::{Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use iceberg::Catalog;
 use iceberg::io::FileIO;
 use iceberg::spec::{
     DataFileFormat, Literal, NestedField, PartitionKey, PartitionSpec, PrimitiveType,

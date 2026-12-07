@@ -18,6 +18,7 @@ use iceberg::spec::Datum;
 #[cfg(test)]
 use iceberg::spec::PartitionKey;
 use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableIdent};
+use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_catalog_sql::{
     SQL_CATALOG_PROP_BIND_STYLE, SQL_CATALOG_PROP_URI, SQL_CATALOG_PROP_WAREHOUSE, SqlBindStyle,
     SqlCatalogBuilder,
@@ -52,7 +53,7 @@ fn iceberg_runtime() -> Result<&'static RwLock<Runtime>, TableError> {
 
 #[derive(Debug)]
 pub struct IcebergFormat {
-    catalog: iceberg_catalog_sql::SqlCatalog,
+    catalog: Arc<dyn Catalog>,
     namespace: NamespaceIdent,
 }
 
@@ -90,6 +91,51 @@ impl IcebergFormat {
             )
             .await
             .map_err(TableError::Iceberg)?;
+        let catalog = Arc::new(catalog) as Arc<dyn Catalog>;
+        Ok(Self {
+            catalog,
+            namespace: NamespaceIdent::new("pylon".to_string()),
+        })
+    }
+
+    pub async fn new_rest(
+        uri: impl Into<String>,
+        warehouse: impl Into<String>,
+        s3_endpoint: impl Into<String>,
+        s3_access_key_id: impl Into<String>,
+        s3_secret_access_key: impl Into<String>,
+        s3_region: impl Into<String>,
+    ) -> Result<Self, TableError> {
+        let catalog = RestCatalogBuilder::default()
+            .with_storage_factory(Arc::new(
+                iceberg_storage_opendal::OpenDalStorageFactory::S3 {
+                    customized_credential_load: None,
+                },
+            ))
+            .load(
+                "pylon",
+                HashMap::from([
+                    (
+                        iceberg_catalog_rest::REST_CATALOG_PROP_URI.to_string(),
+                        uri.into(),
+                    ),
+                    (
+                        iceberg_catalog_rest::REST_CATALOG_PROP_WAREHOUSE.to_string(),
+                        warehouse.into(),
+                    ),
+                    ("s3.endpoint".to_string(), s3_endpoint.into()),
+                    ("s3.access-key-id".to_string(), s3_access_key_id.into()),
+                    (
+                        "s3.secret-access-key".to_string(),
+                        s3_secret_access_key.into(),
+                    ),
+                    ("s3.region".to_string(), s3_region.into()),
+                    ("s3.path-style-access".to_string(), "true".to_string()),
+                ]),
+            )
+            .await
+            .map_err(TableError::Iceberg)?;
+        let catalog = Arc::new(catalog) as Arc<dyn Catalog>;
         Ok(Self {
             catalog,
             namespace: NamespaceIdent::new("pylon".to_string()),
@@ -101,8 +147,8 @@ impl IcebergFormat {
     }
 
     #[doc(hidden)]
-    pub fn test_catalog(&self) -> &iceberg_catalog_sql::SqlCatalog {
-        &self.catalog
+    pub fn test_catalog(&self) -> &dyn Catalog {
+        self.catalog.as_ref()
     }
 
     #[doc(hidden)]
@@ -118,7 +164,7 @@ impl TableFormat for IcebergFormat {
 
     fn table_schema(&self, table: &str) -> Result<SchemaRef, TableError> {
         let identifier = self.identifier(table);
-        let table = load_blocking(&self.catalog, &identifier)?;
+        let table = load_blocking(self.catalog.as_ref(), &identifier)?;
         Ok(Arc::new(schema_to_arrow_schema(
             table.current_schema_ref().as_ref(),
         )?))
@@ -131,7 +177,7 @@ impl TableFormat for IcebergFormat {
         filters: &[ScanPredicate],
     ) -> Result<ScanPlan, TableError> {
         let identifier = self.identifier(table);
-        let table = load_blocking(&self.catalog, &identifier)?;
+        let table = load_blocking(self.catalog.as_ref(), &identifier)?;
         let table = Arc::new(table);
         let schema = table.current_schema_ref();
         let columns = normalize_projection(
@@ -175,7 +221,7 @@ impl TableFormat for IcebergFormat {
 }
 
 fn load_blocking(
-    catalog: &iceberg_catalog_sql::SqlCatalog,
+    catalog: &dyn Catalog,
     identifier: &TableIdent,
 ) -> Result<iceberg::table::Table, TableError> {
     iceberg_runtime()?.read().unwrap().block_on(async {
@@ -208,12 +254,25 @@ fn to_iceberg_predicate(
             field.field_type
         )));
     };
-    let datum = match (&filter.value, primitive) {
-        (Scalar::Int64(value), iceberg::spec::PrimitiveType::Long) => Datum::long(*value),
-        (Scalar::Float64(value), iceberg::spec::PrimitiveType::Double) => Datum::double(*value),
-        (Scalar::Utf8(value), iceberg::spec::PrimitiveType::String) => Datum::string(value.clone()),
-        (Scalar::Boolean(value), iceberg::spec::PrimitiveType::Boolean) => Datum::bool(*value),
-        (Scalar::Date32(value), iceberg::spec::PrimitiveType::Date) => Datum::date(*value),
+    let datum: Option<Datum> = match (&filter.value, primitive) {
+        (Scalar::Int64(value), iceberg::spec::PrimitiveType::Long) => Some(Datum::long(*value)),
+        (Scalar::Float64(value), iceberg::spec::PrimitiveType::Double) => {
+            Some(Datum::double(*value))
+        }
+        (
+            Scalar::Decimal(..),
+            iceberg::spec::PrimitiveType::Decimal {
+                precision: _,
+                scale: _field_scale,
+            },
+        ) => None,
+        (Scalar::Utf8(value), iceberg::spec::PrimitiveType::String) => {
+            Some(Datum::string(value.clone()))
+        }
+        (Scalar::Boolean(value), iceberg::spec::PrimitiveType::Boolean) => {
+            Some(Datum::bool(*value))
+        }
+        (Scalar::Date32(value), iceberg::spec::PrimitiveType::Date) => Some(Datum::date(*value)),
         _ => {
             return Err(TableError::Unsupported(format!(
                 "cannot push predicate on column {} with value type {}",
@@ -222,15 +281,19 @@ fn to_iceberg_predicate(
             )));
         }
     };
+    let Some(datum) = datum else {
+        return Ok(Predicate::AlwaysTrue);
+    };
     let reference = Reference::new(field.name.as_str());
-    Ok(match filter.op {
+    let filter = match filter.op {
         CmpOp::Eq => reference.equal_to(datum),
         CmpOp::NotEq => reference.not_equal_to(datum),
         CmpOp::Lt => reference.less_than(datum),
         CmpOp::LtEq => reference.less_than_or_equal_to(datum),
         CmpOp::Gt => reference.greater_than(datum),
         CmpOp::GtEq => reference.greater_than_or_equal_to(datum),
-    })
+    };
+    Ok(filter)
 }
 
 #[derive(Debug, Clone)]
@@ -249,8 +312,19 @@ impl ScanSplit for IcebergTableSplit {
     fn open(&self, morsel_rows: usize) -> BoxFuture<'static, Result<MorselStream, TableError>> {
         let columns = self.columns.clone();
         let projection = self.projection.clone();
+        let projection_indices = self
+            .table
+            .current_schema_ref()
+            .as_struct()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| projection.contains(&field.name))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
         let predicates = self.predicates.clone();
         let table = self.table.clone();
+        let projection_indices = Arc::new(projection_indices);
         Box::pin(async move {
             let _ = &projection;
             if table.metadata().partition_specs_iter().count() > 1 {
@@ -262,7 +336,10 @@ impl ScanSplit for IcebergTableSplit {
             for predicate in predicates {
                 scan = scan.with_filter(predicate);
             }
-            let scan = scan.with_batch_size(Some(morsel_rows.max(1))).build()?;
+            let scan = scan
+                .with_batch_size(Some(morsel_rows.max(1)))
+                .with_row_selection_enabled(true)
+                .build()?;
             let partition_spec = table.metadata().default_partition_spec().clone();
             let tasks = scan.plan_files().await?.map(move |task_result| {
                 task_result.map(|mut task| {
@@ -274,10 +351,21 @@ impl ScanSplit for IcebergTableSplit {
             let scan_result = table
                 .reader_builder()
                 .with_batch_size(morsel_rows.max(1))
+                .with_data_file_concurrency_limit(1)
+                .with_row_selection_enabled(true)
                 .build()
                 .read(tasks)?;
             let expected_arrow_schema =
                 schema_to_arrow_schema(table.current_schema_ref().as_ref())?;
+            let expected_arrow_schema = Arc::new(
+                expected_arrow_schema
+                    .project(projection_indices.as_slice())
+                    .map_err(|source| {
+                        TableError::Unsupported(format!(
+                            "cannot project Iceberg table schema: {source}"
+                        ))
+                    })?,
+            );
             let stream = scan_result
                 .stream()
                 .map(move |result| {
@@ -304,13 +392,14 @@ impl ScanSplit for IcebergTableSplit {
                                     format!("failed to normalize Iceberg batch: {error}"),
                                 ),
                             })?;
-                        ArrowRecordBatch::try_new(expected_arrow_schema.clone().into(), columns)
-                            .map_err(|source| {
+                        ArrowRecordBatch::try_new(expected_arrow_schema.clone(), columns).map_err(
+                            |source| {
                                 iceberg::Error::new(
                                     iceberg::ErrorKind::Unexpected,
                                     format!("invalid Iceberg batch: {source}"),
                                 )
-                            })
+                            },
+                        )
                     })
                 })
                 .map_err(TableError::Iceberg);
@@ -435,7 +524,7 @@ mod tests {
             .add_data_files(data_files)
             .apply(transaction)
             .unwrap()
-            .commit(&format.catalog)
+            .commit(format.catalog.as_ref())
             .await
             .unwrap();
 
@@ -627,7 +716,7 @@ mod tests {
             .add_data_files(data_files)
             .apply(transaction)
             .unwrap()
-            .commit(&format.catalog)
+            .commit(format.catalog.as_ref())
             .await
             .unwrap();
 

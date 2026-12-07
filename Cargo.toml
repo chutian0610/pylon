@@ -30,6 +30,8 @@ parquet = { version = "58.4", features = ["async"] }
 nom = "8"
 iceberg = "=0.10.0"
 iceberg-catalog-sql = "=0.10.0"
+iceberg-catalog-rest = "=0.10.0"
+iceberg-storage-opendal = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "fs"] }
 futures-util = { version = "0.3", features = ["alloc", "std"] }
 async-channel = "2.5"

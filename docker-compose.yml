@@ -1,0 +1,64 @@
+name: pylon-tpch-acceptance
+services:
+  minio:
+    image: ghcr.io/teableio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: pylon
+      MINIO_ROOT_PASSWORD: ${PYLON_MINIO_PASSWORD:?set PYLON_MINIO_PASSWORD}
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      retries: 30
+    volumes:
+      - minio-data:/data
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["serve"]
+    depends_on:
+      minio:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8181:8181"
+    environment:
+      LAKEKEEPER__PG_ENCRYPTION_KEY: "not-secure-acceptance-key"
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:${PYLON_POSTGRES_PASSWORD:?set PYLON_POSTGRES_PASSWORD}@db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:${PYLON_POSTGRES_PASSWORD:?set PYLON_POSTGRES_PASSWORD}@db:5432/postgres
+      LAKEKEEPER__AUTHZ_BACKEND: allowall
+      LAKEKEEPER__SKIP_STORAGE_VALIDATION: "true"
+      AWS_ACCESS_KEY_ID: pylon
+      AWS_SECRET_ACCESS_KEY: ${PYLON_MINIO_PASSWORD:?set PYLON_MINIO_PASSWORD}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://minio:9000
+      AWS_ALLOW_HTTP: "true"
+      AWS_S3_PATH_STYLE_ACCESS: "true"
+  migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      LAKEKEEPER__PG_ENCRYPTION_KEY: "not-secure-acceptance-key"
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:${PYLON_POSTGRES_PASSWORD:?set PYLON_POSTGRES_PASSWORD}@db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:${PYLON_POSTGRES_PASSWORD:?set PYLON_POSTGRES_PASSWORD}@db:5432/postgres
+      LAKEKEEPER__AUTHZ_BACKEND: allowall
+  db:
+    image: public.ecr.aws/docker/library/postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${PYLON_POSTGRES_PASSWORD:?set PYLON_POSTGRES_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -p 5432 -d postgres"]
+      interval: 2s
+      retries: 30
+    volumes:
+      - lakekeeper-db:/var/lib/postgresql/data
+volumes:
+  minio-data:
+  lakekeeper-db:

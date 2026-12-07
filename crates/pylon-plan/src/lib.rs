@@ -38,6 +38,8 @@ pub struct Pipeline {
     pub limit: Option<u64>,
     /// 全局聚合 barrier：为空表示普通线性流水线。
     pub aggregate: Option<AggregateSpec>,
+    /// 聚合 barrier 之后的最终投影；普通查询的投影仍在 `ops` 中。
+    pub post_aggregate_projection: Option<(Vec<Expr>, SchemaRef)>,
     /// 聚合或投影后的 barrier 排序；`limit` 仅在排序后生效。
     pub sort: Option<SortSpec>,
 }
@@ -416,16 +418,10 @@ fn physical_scan(
     else {
         return Err(PlanError::Internal("physical lowering 丢失 Scan".into()));
     };
-    let projection = aggregate
-        .is_none()
-        .then(|| normalize_projection(table, Some(columns), table_schema.fields().len()))
-        .transpose()
+    let projection = normalize_projection(table, Some(columns), table_schema.fields().len())
         .map_err(PlanError::Table)?;
-    let scan = match &projection {
-        Some(pruned) => format.scan(table, Some(pruned), pushed)?,
-        None => format.scan(table, None, pushed)?,
-    };
-    let expected_projection = projection.as_deref().unwrap_or(&scan.projection);
+    let scan = format.scan(table, Some(&projection), pushed)?;
+    let expected_projection = projection.as_slice();
     if scan.projection != expected_projection {
         return Err(PlanError::Internal(format!(
             "TableFormat '{}' returned projection {:?}, expected {:?}",
@@ -444,6 +440,7 @@ fn physical_scan(
         .into_iter()
         .map(|predicate| Operator::Filter { predicate })
         .collect();
+    let mut post_aggregate_projection = None;
 
     let output_schema = match &project {
         Some((exprs, schema)) => {
@@ -453,10 +450,14 @@ fn physical_scan(
                     .enumerate()
                     .all(|(i, e)| matches!(e, Expr::Column { index, .. } if *index == i));
             if !identity {
-                ops.push(Operator::Project {
-                    exprs: exprs.clone(),
-                    schema: schema.clone(),
-                });
+                if aggregate.is_some() {
+                    post_aggregate_projection = Some((exprs.clone(), schema.clone()));
+                } else {
+                    ops.push(Operator::Project {
+                        exprs: exprs.clone(),
+                        schema: schema.clone(),
+                    });
+                }
                 schema.clone()
             } else {
                 scan_schema.clone()
@@ -464,10 +465,6 @@ fn physical_scan(
         }
         None => scan_schema.clone(),
     };
-    if aggregate.is_some() {
-        ops.clear();
-    }
-
     Ok(Pipeline {
         table: table.clone(),
         scan,
@@ -478,6 +475,7 @@ fn physical_scan(
             .map_or(output_schema, |aggregate| aggregate.schema.clone()),
         limit,
         aggregate,
+        post_aggregate_projection,
         sort,
     })
 }

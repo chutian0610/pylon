@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, Int64Array, RecordBatch,
+    StringArray,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 
@@ -189,6 +190,62 @@ fn incompatible_operand_types_are_rejected() {
     assert!(err.contains("cannot compare Utf8 with Int64"), "{err}");
     let err = Expr::logical_not(a()).unwrap_err();
     assert!(err.contains("NOT expects BOOLEAN"), "{err}");
+}
+
+#[test]
+fn decimal_comparison_promotes_to_common_scale_and_precision() {
+    let left = Expr::literal(Scalar::Decimal(4, 12, 2)); // 0.04
+    let lower = Expr::literal(Scalar::Decimal(4, 2, 2)); // 0.02
+    let upper = Expr::literal(Scalar::Decimal(4, 6, 2)); // 0.06
+    let expression = Expr::binary(
+        BinaryOp::And,
+        Expr::binary(BinaryOp::GtEq, left.clone(), lower).unwrap(),
+        Expr::binary(BinaryOp::LtEq, left, upper).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(expression.data_type(), DataType::Boolean);
+    let array = eval(&expression, &batch()).unwrap();
+    let values = array
+        .as_any()
+        .downcast_ref::<arrow::array::BooleanArray>()
+        .unwrap();
+    assert!(values.value(0));
+}
+
+#[test]
+fn decimal_column_comparison_uses_common_scale() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "amount",
+        DataType::Decimal128(12, 2),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(
+            Decimal128Array::from(vec![1_i128, 100_i128, 101_i128])
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    let amount = Expr::column(0, "amount", DataType::Decimal128(12, 2));
+    let expression = Expr::binary(
+        BinaryOp::Gt,
+        amount,
+        Expr::literal(Scalar::Decimal(1, 2, 2)),
+    )
+    .unwrap();
+    let array = eval(&expression, &batch).unwrap();
+    let values = array
+        .as_any()
+        .downcast_ref::<arrow::array::BooleanArray>()
+        .unwrap();
+    assert_eq!(
+        (0..values.len())
+            .map(|index| values.value(index))
+            .collect::<Vec<_>>(),
+        [false, true, true]
+    );
 }
 
 // ---- 求值语义 ----
