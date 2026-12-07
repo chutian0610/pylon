@@ -82,3 +82,19 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 
 MinIO（S3 兼容）+ Lakekeeper（Iceberg REST Catalog）承担开发与集成测试；
 单元测试走本地文件系统与轻量 catalog。
+
+### TPC-H SF1 验收环境（Issue #8）
+
+```bash
+bash scripts/run_tpch_acceptance.sh
+```
+
+脚本会重建 Lakekeeper + MinIO + Postgres，bootstrap warehouse `pylon`，用 PyIceberg
+写入确定性 SF1 形态的 `lineitem` 与 `part`，再通过 DuckDB 读同一批 Parquet 执行
+Q1/Q6 对拍。运行前需要本仓库根目录存在 `.venv`（含 `pyiceberg`、`pyarrow`、
+`duckdb`）。如需指定宿主机可达的 MinIO endpoint：
+
+```bash
+PYLON_ICEBERG_S3_ENDPOINT=http://<host-ip>:9000 \
+  .venv/bin/python scripts/run_tpch_acceptance.sh
+```

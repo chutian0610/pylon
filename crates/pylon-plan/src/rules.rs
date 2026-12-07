@@ -153,6 +153,7 @@ fn collect_scan_needed(
                     need.extend(arg.column_refs());
                 }
             }
+            let _ = required;
             collect_scan_needed(input, Some(&need), scan_needed);
         }
         LogicalPlan::Sort { keys, input, .. } => {
@@ -225,7 +226,7 @@ fn remap_plan(plan: &LogicalPlan, needed: &BTreeSet<usize>) -> LogicalPlan {
             distinct,
             input,
         } => {
-            let scan_relative = false;
+            let scan_relative = !*distinct;
             LogicalPlan::Aggregate {
                 keys: if *distinct {
                     keys.clone()

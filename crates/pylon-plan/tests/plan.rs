@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::AsArray;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use futures_util::StreamExt;
 use pylon_plan::{
     Operator, PlanError, execute_metadata, plan, plan_explain, plan_metadata, render,
 };
@@ -410,6 +411,38 @@ fn aggregate_logical_plan_is_explainable() {
     assert!(text.contains("Scan t [a, b] pushed=[a > 0]"), "{text}");
     assert!(e.pipeline.is_ok());
     assert!(plan(sql, &format).is_ok());
+}
+
+#[test]
+fn aggregate_scans_apply_hint_predicates_with_residual_filter() {
+    let (_dir, format) = fixture();
+    let pipeline = plan("SELECT COUNT(*) FROM t WHERE a > 8", &format).unwrap();
+    assert_eq!(pipeline.ops.len(), 1, "{:?}", pipeline.ops);
+    let Some(Operator::Filter { predicate }) = pipeline.ops.first() else {
+        unreachable!("aggregate residual filter must remain in pipeline ops");
+    };
+    assert_eq!(predicate.to_string(), "a > 8");
+    assert_eq!(pipeline.scan.splits.len(), 2);
+    let mut rows = 0;
+    for split in &pipeline.scan.splits {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stream = runtime.block_on(split.open(2)).unwrap();
+        rows += tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                stream
+                    .map(Result::unwrap)
+                    .map(|batch| batch.num_rows())
+                    .fold(0, |left, right| async move { left + right })
+                    .await
+            });
+    }
+    assert_eq!(rows, 20, "scan hints must not remove rows");
 }
 
 /// TableFormat 若违反 scan 投影契约（未按表序去重返回），planner 必须拒绝而非静默错位。

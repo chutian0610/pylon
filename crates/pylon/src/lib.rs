@@ -44,11 +44,56 @@ pub enum CatalogConfig {
         database: PathBuf,
         warehouse: PathBuf,
     },
+    IcebergRest {
+        uri: String,
+        warehouse: String,
+        s3_endpoint: String,
+        s3_access_key_id: String,
+        s3_secret_access_key: String,
+        s3_region: String,
+    },
 }
 
 impl CatalogConfig {
     #[allow(clippy::result_large_err)]
     pub fn from_env() -> Result<Self, PylonError> {
+        let rest_fields = (
+            std::env::var("PYLON_ICEBERG_REST_URI"),
+            std::env::var("PYLON_ICEBERG_REST_WAREHOUSE"),
+        );
+        let s3_fields = (
+            std::env::var("PYLON_ICEBERG_S3_ENDPOINT"),
+            std::env::var("PYLON_ICEBERG_S3_ACCESS_KEY_ID"),
+            std::env::var("PYLON_ICEBERG_S3_SECRET_ACCESS_KEY"),
+        );
+        match (rest_fields, s3_fields) {
+            (
+                (Ok(uri), Ok(warehouse)),
+                (Ok(s3_endpoint), Ok(s3_access_key_id), Ok(s3_secret_access_key)),
+            ) => {
+                return Ok(Self::IcebergRest {
+                    uri,
+                    warehouse,
+                    s3_endpoint,
+                    s3_access_key_id,
+                    s3_secret_access_key,
+                    s3_region: std::env::var("PYLON_ICEBERG_S3_REGION")
+                        .unwrap_or_else(|_| "us-east-1".to_string()),
+                });
+            }
+            ((Ok(_), Ok(_)), _) => {
+                return Err(PylonError::Catalog(
+                    "PYLON_ICEBERG_S3_ENDPOINT, PYLON_ICEBERG_S3_ACCESS_KEY_ID, and PYLON_ICEBERG_S3_SECRET_ACCESS_KEY must be set with REST catalog".into(),
+                ));
+            }
+            ((Ok(_), Err(_)) | (Err(_), Ok(_)), _) => {
+                return Err(PylonError::Catalog(
+                    "PYLON_ICEBERG_REST_URI and PYLON_ICEBERG_REST_WAREHOUSE must be set together"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
         match (
             std::env::var("PYLON_ICEBERG_DB"),
             std::env::var("PYLON_ICEBERG_WAREHOUSE"),
@@ -75,6 +120,27 @@ impl CatalogConfig {
                 let runtime = catalog_runtime()?;
                 let format = runtime
                     .block_on(IcebergFormat::new_local_sqlite(database, warehouse))
+                    .map_err(|error| PylonError::Catalog(error.to_string()))?;
+                Ok(Box::new(format))
+            }
+            Self::IcebergRest {
+                uri,
+                warehouse,
+                s3_endpoint,
+                s3_access_key_id,
+                s3_secret_access_key,
+                s3_region,
+            } => {
+                let runtime = catalog_runtime()?;
+                let format = runtime
+                    .block_on(IcebergFormat::new_rest(
+                        uri,
+                        warehouse,
+                        s3_endpoint,
+                        s3_access_key_id,
+                        s3_secret_access_key,
+                        s3_region,
+                    ))
                     .map_err(|error| PylonError::Catalog(error.to_string()))?;
                 Ok(Box::new(format))
             }

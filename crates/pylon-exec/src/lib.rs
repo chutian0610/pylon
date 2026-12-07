@@ -543,9 +543,10 @@ impl HashAggregateState {
         }
         for (key, row) in encoded_keys {
             let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
-            let states = groups
-                .entry(key)
-                .or_insert_with(|| vec![AggValue::default(); self.spec.aggs.len()]);
+            let states = groups.entry(key).or_default();
+            if states.len() < self.spec.aggs.len() {
+                states.resize_with(self.spec.aggs.len(), AggValue::default);
+            }
             for (agg_index, agg) in self.spec.aggs.iter().enumerate() {
                 let state = &mut states[agg_index];
                 match agg.func {
@@ -789,6 +790,20 @@ impl PipelineDriver {
         let morsels = sink.take_morsels();
         if let Some(aggregate) = state.take_aggregate() {
             let mut batches = aggregate.finalize()?;
+            if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
+                batches = batches
+                    .into_iter()
+                    .map(|batch| {
+                        pipeline::eval(
+                            &Operator::Project {
+                                exprs: exprs.clone(),
+                                schema: schema.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             if let Some(sort) = &pipeline.sort {
                 batches = sort_morsels(batches, sort, pipeline.output_schema.clone())?;
             }

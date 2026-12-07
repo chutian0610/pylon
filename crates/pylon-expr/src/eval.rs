@@ -18,28 +18,40 @@ use arrow::compute::cast;
 use arrow::compute::kernels::boolean;
 use arrow::compute::kernels::cmp;
 use arrow::compute::kernels::numeric;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Schema};
 
 use crate::{BinaryOp, Expr, ExprError, Scalar};
 
 /// 对一个 Morsel 逐行求值，返回等长数组。
 pub fn eval(expr: &Expr, morsel: &RecordBatch) -> Result<ArrayRef, ExprError> {
+    eval_in(expr, morsel, morsel.schema_ref())
+}
+
+/// 按 `schema` 解释列索引，再对等长 Morsel 求值。
+pub fn eval_with_schema(expr: &Expr, morsel: &RecordBatch) -> Result<ArrayRef, ExprError> {
+    eval_in(expr, morsel, morsel.schema_ref())
+}
+
+fn eval_in(expr: &Expr, morsel: &RecordBatch, schema: &Schema) -> Result<ArrayRef, ExprError> {
     match expr {
-        Expr::Column { index, name, .. } => morsel
-            .columns()
-            .get(*index)
-            .cloned()
-            .ok_or_else(|| ExprError(format!("column {name} (index {index}) not in morsel"))),
+        Expr::Column { index, name, .. } => {
+            let field = schema
+                .fields()
+                .get(*index)
+                .ok_or_else(|| ExprError(format!("column {name} (index {index}) not in morsel")))?;
+            let value = morsel.column_by_name(field.name()).cloned();
+            value.ok_or_else(|| ExprError(format!("column {name} (index {index}) not in morsel")))
+        }
 
         Expr::Literal { value, .. } => Ok(literal_array(value, morsel.num_rows())),
 
         Expr::Cast { expr, to } => {
-            let value = eval(expr, morsel)?;
+            let value = eval_in(expr, morsel, schema)?;
             cast(&value, to).map_err(|e| ExprError(format!("cast to {to}: {e}")))
         }
 
         Expr::Not { expr } => {
-            let value = eval(expr, morsel)?;
+            let value = eval_in(expr, morsel, schema)?;
             let bools = value
                 .as_any()
                 .downcast_ref::<BooleanArray>()
@@ -50,12 +62,12 @@ pub fn eval(expr: &Expr, morsel: &RecordBatch) -> Result<ArrayRef, ExprError> {
         }
 
         Expr::Neg { expr, .. } => {
-            let value = eval(expr, morsel)?;
+            let value = eval_in(expr, morsel, schema)?;
             numeric::neg(&value).map_err(|e| ExprError(format!("negate: {e}")))
         }
 
         Expr::IsNull { expr, negated } => {
-            let value = eval(expr, morsel)?;
+            let value = eval_in(expr, morsel, schema)?;
             let out = if *negated {
                 boolean::is_not_null(value.as_ref())?
             } else {
@@ -67,8 +79,8 @@ pub fn eval(expr: &Expr, morsel: &RecordBatch) -> Result<ArrayRef, ExprError> {
         Expr::Binary {
             op, left, right, ..
         } => {
-            let l = eval(left, morsel)?;
-            let r = eval(right, morsel)?;
+            let l = eval_in(left, morsel, schema)?;
+            let r = eval_in(right, morsel, schema)?;
             binary_op(*op, l.as_ref(), r.as_ref())
         }
     }
