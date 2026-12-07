@@ -7,7 +7,7 @@ scale 更强。
 
 ## 当前状态
 
-**M1 实现中。** 首条端到端弹道（M1/T1，#2）已落地，SQL 文本进、Arrow 结果出的
+**M1 验收收口中（#9）。** 首条端到端弹道（M1/T1，#2）已落地，SQL 文本进、Arrow 结果出的
 规格级接缝自第一天贯通：
 
 ```
@@ -44,7 +44,8 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
   WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY GROUP BY l_returnflag"
 ```
 
-术语表见 [CONTEXT.md](CONTEXT.md)，决策记录见 [docs/adr/](docs/adr/)。
+术语表见 [CONTEXT.md](CONTEXT.md)，决策记录见 [docs/adr/](docs/adr/)，参考延迟基线见
+[docs/benchmarks/](docs/benchmarks/)。
 
 ## 已定架构决策
 
@@ -78,15 +79,56 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
   见 ADR-0009）。
 - 不使用 DataFusion 运行时；UPDATE / DELETE / MERGE INTO / CTAS 不在当前范围。
 
-## 开发环境（规划）
+## 快速上手
 
-MinIO（S3 兼容）+ Lakekeeper（Iceberg REST Catalog）承担开发与集成测试；
-单元测试走本地文件系统与轻量 catalog。
+### 依赖
 
-### TPC-H SF1 验收环境（Issue #8）
+- Rust 1.85+
+- Docker Compose（本地使用 `docker-compose` 命令）
+- Python 虚拟环境 `.venv`，包含 `pyiceberg`、`pyarrow`、`duckdb`
+- 仓库根目录 `.env` 提供 `PYLON_MINIO_PASSWORD`
+
+### 本地 SQL 快速验证
+
+先构建 CLI，再用任意包含 `<table>/*.parquet` 的目录查询：
+
+```bash
+cargo build -p pylon
+./target/debug/pylon --data-dir <data-dir> "SELECT a, b FROM t LIMIT 10"
+```
+
+本地 Iceberg SQLite catalog 也可通过环境变量切换：
+
+```bash
+PYLON_ICEBERG_DB=<catalog.db> \
+PYLON_ICEBERG_WAREHOUSE=<warehouse> \
+  ./target/debug/pylon "SHOW TABLES"
+```
+
+### TPC-H SF1 验收（Issue #8）
+
+`.env` 中配置 `PYLON_MINIO_PASSWORD` 后，一键重建 Lakekeeper + MinIO + Postgres、
+写入确定性 SF1 形态数据，并执行 Q1/Q6 DuckDB 对拍：
 
 ```bash
 bash scripts/run_tpch_acceptance.sh
+```
+
+脚本要求 `.venv/bin/python` 可用。如需指定宿主机可达的 MinIO endpoint：
+
+```bash
+PYLON_ICEBERG_S3_ENDPOINT=http://<host-ip>:9000 \
+  bash scripts/run_tpch_acceptance.sh
+```
+
+### M1 验收收口（Issue #9）
+
+统一入口执行格式检查、Clippy、全量测试、构建、TPC-H 对拍，并把延迟基线写入
+`docs/benchmarks/`：
+
+```bash
+bash scripts/run_m1_acceptance.sh
+PYLON_TPCH_SCALE_FACTOR=1 PYLON_BENCHMARK_RUNS=5 bash scripts/run_m1_acceptance.sh
 ```
 
 脚本会重建 Lakekeeper + MinIO + Postgres，bootstrap warehouse `pylon`，用 PyIceberg
