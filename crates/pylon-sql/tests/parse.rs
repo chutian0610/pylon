@@ -55,7 +55,7 @@ fn parses_projection_with_limit() {
             SelectItem::Expr(column("b", 10)),
         ]
     );
-    assert_eq!(q.from, ident("t", 17));
+    assert_eq!(q.from.name, ident("t", 17));
     assert_eq!(
         q.limit,
         Some(Limit {
@@ -73,7 +73,7 @@ fn parses_projection_with_limit() {
 fn keywords_case_insensitive_and_limit_optional() {
     let q = query("select * from T");
     assert_eq!(q.items, vec![SelectItem::Wildcard(Span::new(7, 8))]);
-    assert_eq!(q.from, ident("T", 14));
+    assert_eq!(q.from.name, ident("T", 14));
     assert_eq!(q.limit, None);
 }
 
@@ -95,7 +95,7 @@ fn quoted_identifiers_keep_case_and_admit_keywords() {
         ]
     );
     assert_eq!(
-        q.from,
+        q.from.name,
         Ident {
             name: "My Table".into(),
             span: Span::new(27, 37)
@@ -107,13 +107,41 @@ fn quoted_identifiers_keep_case_and_admit_keywords() {
 fn line_comments_are_skipped() {
     let q = query("-- lead\nSELECT a -- trailing\nFROM t");
     assert_eq!(q.items, vec![SelectItem::Expr(column("a", 15))]);
-    assert_eq!(q.from, ident("t", 34));
+    assert_eq!(q.from.name, ident("t", 34));
 }
 
 #[test]
 fn trailing_semicolon_is_accepted() {
     let q = query("SELECT a FROM t;");
-    assert_eq!(q.from, ident("t", 14));
+    assert_eq!(q.from.name, ident("t", 14));
+}
+
+#[test]
+fn parses_inner_join_and_table_aliases() {
+    let q = query("SELECT l.a, p.b FROM lineitem l JOIN part p ON l.a = p.a");
+    assert_eq!(q.from.name, ident("lineitem", 21));
+    assert_eq!(q.from.alias, Some(ident("l", 30)));
+    let join = q.join.expect("INNER JOIN should parse");
+    assert_eq!(join.kind, pylon_sql::JoinKind::Inner);
+    assert_eq!(join.right.name, ident("part", 37));
+    assert_eq!(join.right.alias, Some(ident("p", 42)));
+    assert_eq!(
+        join.on,
+        pylon_sql::Expr::Binary {
+            left: Box::new(pylon_sql::Expr::QualifiedColumn {
+                qualifier: ident("l", 47),
+                name: ident("a", 49),
+                span: Span::new(47, 50),
+            }),
+            op: pylon_sql::BinaryOp::Eq,
+            right: Box::new(pylon_sql::Expr::QualifiedColumn {
+                qualifier: ident("p", 53),
+                name: ident("a", 55),
+                span: Span::new(53, 56),
+            }),
+            span: Span::new(47, 56),
+        }
+    );
 }
 
 // ---- 表达式：优先级与 span ----
@@ -463,7 +491,10 @@ fn error_select_list_cannot_be_empty() {
 fn error_missing_table_name() {
     let e = err("SELECT a FROM");
     assert_eq!(e.span, Span::new(13, 13));
-    assert_eq!(e.message, "expected table name, found end of input");
+    assert_eq!(
+        e.message,
+        "expected table name after FROM, found end of input"
+    );
 }
 
 #[test]
@@ -484,11 +515,10 @@ fn error_limit_requires_integer() {
 
 #[test]
 fn error_trailing_input_lists_remaining_clauses() {
-    let e = err("SELECT a FROM t x");
-    assert_eq!(e.span, Span::new(16, 17));
+    let q = query("SELECT a FROM t x");
     assert_eq!(
-        e.message,
-        "expected WHERE, GROUP BY, ORDER BY, LIMIT, or end of input, found 'x'"
+        q.from.alias.as_ref().map(|alias| alias.name.clone()),
+        Some("x".into())
     );
 
     // 全部子句已消费后期望收缩为 end of input

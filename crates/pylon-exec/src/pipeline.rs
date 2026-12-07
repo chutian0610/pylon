@@ -15,21 +15,7 @@ use crate::ExecError;
 #[allow(clippy::result_large_err)]
 pub(crate) fn eval(op: &Operator, morsel: &RecordBatch) -> Result<RecordBatch, ExecError> {
     match op {
-        Operator::Filter { predicate } => {
-            let mask = pylon_expr::eval(predicate, morsel)
-                .map_err(|e| ExecError::Operator(format!("Filter: {e}")))?;
-            let bools = mask
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| {
-                    ExecError::Operator(format!(
-                        "Filter: predicate produced {}, expected BOOLEAN",
-                        mask.data_type()
-                    ))
-                })?;
-            filter_record_batch(morsel, bools)
-                .map_err(|e| ExecError::Operator(format!("Filter: {e}")))
-        }
+        Operator::Filter { predicate } => filter(predicate, morsel),
         Operator::Project { exprs, schema } => {
             let columns = exprs
                 .iter()
@@ -42,6 +28,25 @@ pub(crate) fn eval(op: &Operator, morsel: &RecordBatch) -> Result<RecordBatch, E
                 .map_err(|e| ExecError::Operator(format!("Project: {e}")))
         }
     }
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn filter(
+    predicate: &pylon_expr::Expr,
+    morsel: &RecordBatch,
+) -> Result<RecordBatch, ExecError> {
+    let mask = pylon_expr::eval(predicate, morsel)
+        .map_err(|e| ExecError::Operator(format!("Filter: {e}")))?;
+    let bools = mask
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or_else(|| {
+            ExecError::Operator(format!(
+                "Filter: predicate produced {}, expected BOOLEAN",
+                mask.data_type()
+            ))
+        })?;
+    filter_record_batch(morsel, bools).map_err(|e| ExecError::Operator(format!("Filter: {e}")))
 }
 
 /// Pipeline 终点：收集结果并执行 LIMIT。多个计算线程并发推入。

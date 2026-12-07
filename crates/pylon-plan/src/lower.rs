@@ -1,45 +1,75 @@
 //! AST → LogicalPlan 绑定（analysis）：列名解析、类型推断（含隐式转换物化为
 //! Cast）、聚合提取与 GROUP BY 合法性、BETWEEN 脱糖。所有用户可见错误带 Span。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use pylon_expr::{Expr, IntervalUnit, Scalar, parse_interval, parse_number, ymd_to_date32};
 use pylon_sql::{AggFunc, Expr as Ast, Ident, Query, SelectItem, Span, UnaryOp};
+use pylon_table::{TableError, TableFormat};
 
 use crate::logical::{AggExpr, LogicalPlan, NamedExpr, schema_of, schema_of_aggregate};
 use crate::{PlanError, resolve_column};
 
 /// 查询 lowering 入口（语句分派在 [`crate::plan_inner`]，SHOW/DESCRIBE 不走到这）。
-pub(crate) fn lower(query: &Query, schema: SchemaRef) -> Result<LogicalPlan, PlanError> {
-    lower_query(query, schema)
+pub(crate) fn lower(query: &Query, format: &dyn TableFormat) -> Result<LogicalPlan, PlanError> {
+    let left_schema = bound_table(&query.from.name, format)?;
+    let right = query
+        .join
+        .as_ref()
+        .map(|join| -> Result<(pylon_sql::Join, SchemaRef), PlanError> {
+            let schema = bound_table(&join.right.name, format)?;
+            Ok((join.clone(), schema))
+        })
+        .transpose()?;
+    lower_query(query, left_schema, right)
 }
 
-fn lower_query(q: &Query, table_schema: SchemaRef) -> Result<LogicalPlan, PlanError> {
-    let table = &q.from;
-    let scan = LogicalPlan::Scan {
-        table: table.name.clone(),
-        columns: (0..table_schema.fields().len()).collect(),
-        schema: table_schema.clone(),
-        table_schema,
-        filters: Vec::new(),
-    };
+fn bound_table(
+    table: &Ident,
+    format: &dyn TableFormat,
+) -> Result<arrow::datatypes::SchemaRef, PlanError> {
+    format
+        .table_schema(&table.name)
+        .map_err(|error| match error {
+            TableError::TableNotFound(_) => PlanError::TableNotFound {
+                ident: table.clone(),
+            },
+            other => PlanError::Table(other),
+        })
+}
 
-    // WHERE：聚合不许进谓词（那是 HAVING，M1 明确不做）
-    let base = if let Some(ast) = &q.selection {
-        if let Some(span) = first_aggregate_span(ast) {
-            return Err(PlanError::Bind {
-                span,
-                message: "aggregate functions are not allowed in WHERE".into(),
-            });
-        }
-        let predicate = bind_expr(ast, &scan.schema())?;
-        LogicalPlan::Filter {
-            predicate,
-            input: Arc::new(scan),
-        }
+fn lower_query(
+    q: &Query,
+    left_schema: SchemaRef,
+    join: Option<(pylon_sql::Join, SchemaRef)>,
+) -> Result<LogicalPlan, PlanError> {
+    let base = if let Some((join_ast, right_schema)) = join {
+        let mut fields = tagged_fields(&left_schema, &source_label(&q.from));
+        fields.extend(tagged_fields(&right_schema, &source_label(&join_ast.right)));
+        let schema = Arc::new(arrow::datatypes::Schema::new(fields));
+        let on = bind_expr(&join_ast.on, &schema)?;
+        let span = join_ast.span();
+        let (probe_keys, build_keys, residual) =
+            extract_hash_join(on, left_schema.fields().len(), span)?;
+        let join = LogicalPlan::Join {
+            probe_keys,
+            build_keys,
+            residual,
+            schema: schema.clone(),
+            span,
+            left: Arc::new(scan_plan(&q.from.name, left_schema, &source_label(&q.from))),
+            right: Arc::new(scan_plan(
+                &join_ast.right.name,
+                right_schema,
+                &source_label(&join_ast.right),
+            )),
+        };
+        apply_where(&join, q)?
     } else {
-        scan
+        let scan = scan_plan(&q.from.name, left_schema, &source_label(&q.from));
+        apply_where(&scan, q)?
     };
 
     // 聚合模式：SELECT 里出现聚合，或有 GROUP BY
@@ -169,6 +199,224 @@ fn lower_query(q: &Query, table_schema: SchemaRef) -> Result<LogicalPlan, PlanEr
     })
 }
 
+fn scan_plan(table: &Ident, table_schema: SchemaRef, source: &str) -> LogicalPlan {
+    let fields = tagged_fields(&table_schema, source);
+    LogicalPlan::Scan {
+        table: table.name.clone(),
+        columns: (0..table_schema.fields().len()).collect(),
+        schema: Arc::new(arrow::datatypes::Schema::new(fields)),
+        table_schema,
+        filters: Vec::new(),
+    }
+}
+
+fn tagged_fields(schema: &SchemaRef, source: &str) -> Vec<arrow::datatypes::Field> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            field.as_ref().clone().with_metadata(HashMap::from([(
+                SOURCE_METADATA_KEY.to_string(),
+                source.to_string(),
+            )]))
+        })
+        .collect()
+}
+
+fn apply_where(input: &LogicalPlan, q: &Query) -> Result<LogicalPlan, PlanError> {
+    let Some(ast) = &q.selection else {
+        return Ok(input.clone());
+    };
+    if let Some(span) = first_aggregate_span(ast) {
+        return Err(PlanError::Bind {
+            span,
+            message: "aggregate functions are not allowed in WHERE".into(),
+        });
+    }
+    let predicate = bind_expr(ast, &input.schema())?;
+    Ok(LogicalPlan::Filter {
+        predicate,
+        input: Arc::new(input.clone()),
+    })
+}
+
+const SOURCE_METADATA_KEY: &str = "pylon_source";
+
+fn source_label(table: &pylon_sql::TableRef) -> String {
+    table
+        .alias
+        .as_ref()
+        .map_or_else(|| table.name.name.clone(), |alias| alias.name.clone())
+}
+
+fn resolve_qualified(
+    schema: &SchemaRef,
+    qualifier: &Ident,
+    name: &Ident,
+) -> Result<usize, PlanError> {
+    let source_candidates = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| {
+            field
+                .metadata()
+                .get(SOURCE_METADATA_KEY)
+                .is_some_and(|source| source.eq_ignore_ascii_case(&qualifier.name))
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if source_candidates.is_empty() {
+        return Err(PlanError::ColumnNotFound {
+            ident: qualifier.clone(),
+        });
+    }
+    let exact_candidates = source_candidates
+        .iter()
+        .copied()
+        .filter(|index| schema.field(*index).name() == &name.name)
+        .collect::<Vec<_>>();
+    let candidates = if exact_candidates.len() == 1 {
+        exact_candidates
+    } else {
+        source_candidates
+            .iter()
+            .copied()
+            .filter(|index| schema.field(*index).name().eq_ignore_ascii_case(&name.name))
+            .collect::<Vec<_>>()
+    };
+    if candidates.len() > 1 {
+        return Err(PlanError::AmbiguousColumn {
+            ident: name.clone(),
+        });
+    }
+    if let Some(index) = candidates.first() {
+        return Ok(*index);
+    }
+    Err(PlanError::ColumnNotFound {
+        ident: name.clone(),
+    })
+}
+
+type HashJoinKeyExtraction = (Vec<Expr>, Vec<Expr>, Option<Expr>);
+
+fn extract_hash_join(
+    on: Expr,
+    left_width: usize,
+    span: Span,
+) -> Result<HashJoinKeyExtraction, PlanError> {
+    let mut conjuncts = Vec::new();
+    split_conjuncts(on, &mut conjuncts);
+    let mut probe_keys = Vec::new();
+    let mut build_keys = Vec::new();
+    let mut residual = Vec::new();
+    for conjunct in conjuncts {
+        let Expr::Binary {
+            op: pylon_expr::BinaryOp::Eq,
+            left,
+            right,
+            ..
+        } = conjunct
+        else {
+            residual.push(conjunct);
+            continue;
+        };
+        let left_refs = left.column_refs();
+        let right_refs = right.column_refs();
+        let left_side =
+            |refs: &[usize]| !refs.is_empty() && refs.iter().all(|index| *index < left_width);
+        let right_side =
+            |refs: &[usize]| !refs.is_empty() && refs.iter().all(|index| *index >= left_width);
+        let remap_right = |expr: Expr| remap_right_columns(expr, left_width);
+        if left_side(&left_refs) && right_side(&right_refs) {
+            probe_keys.push(*left);
+            build_keys.push(remap_right(*right));
+        } else if left_side(&right_refs) && right_side(&left_refs) {
+            probe_keys.push(*right);
+            build_keys.push(remap_right(*left));
+        } else {
+            residual.push(Expr::Binary {
+                op: pylon_expr::BinaryOp::Eq,
+                left,
+                right,
+                data_type: arrow::datatypes::DataType::Boolean,
+            });
+        }
+    }
+    if probe_keys.is_empty() {
+        return Err(PlanError::Bind {
+            span,
+            message: "INNER JOIN requires at least one equality predicate between the two inputs"
+                .into(),
+        });
+    }
+    Ok((
+        probe_keys,
+        build_keys,
+        residual.into_iter().reduce(|left, right| {
+            Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                .unwrap_or_else(|_| unreachable!("AND of two predicates is valid"))
+        }),
+    ))
+}
+
+fn split_conjuncts(expr: Expr, output: &mut Vec<Expr>) {
+    if let Expr::Binary {
+        op: pylon_expr::BinaryOp::And,
+        left,
+        right,
+        ..
+    } = expr
+    {
+        split_conjuncts(*left, output);
+        split_conjuncts(*right, output);
+    } else {
+        output.push(expr);
+    }
+}
+
+fn remap_right_columns(expr: Expr, left_width: usize) -> Expr {
+    match expr {
+        Expr::Column {
+            index,
+            name,
+            data_type,
+        } if index >= left_width => Expr::Column {
+            index: index - left_width,
+            name,
+            data_type,
+        },
+        Expr::Literal { value, data_type } => Expr::Literal { value, data_type },
+        Expr::Cast { expr, to } => Expr::Cast {
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+            to,
+        },
+        Expr::Not { expr } => Expr::Not {
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+        },
+        Expr::Neg { expr, data_type } => Expr::Neg {
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+            data_type,
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+            negated,
+        },
+        Expr::Binary {
+            op,
+            left,
+            right,
+            data_type,
+        } => Expr::Binary {
+            op,
+            left: Box::new(remap_right_columns(*left, left_width)),
+            right: Box::new(remap_right_columns(*right, left_width)),
+            data_type,
+        },
+        Expr::Column { .. } => expr,
+    }
+}
+
 // ---- AST 表达式绑定 ----
 
 /// 把 AST 表达式绑定到 `schema`：列名解析、字面量定型、类型裁决（错误带 Span）。
@@ -187,6 +435,13 @@ fn bind_expr_with(ast: &Ast, schema: &SchemaRef, post_projection: bool) -> Resul
     match ast {
         Ast::Column(ident) => {
             let idx = resolve_column(schema, ident)?;
+            let field = &schema.fields()[idx];
+            Ok(Expr::column(idx, field.name(), field.data_type().clone()))
+        }
+        Ast::QualifiedColumn {
+            qualifier, name, ..
+        } => {
+            let idx = resolve_qualified(schema, qualifier, name)?;
             let field = &schema.fields()[idx];
             Ok(Expr::column(idx, field.name(), field.data_type().clone()))
         }
@@ -465,6 +720,15 @@ fn bind_agg_subtree(
                 ident.name
             ),
         }),
+        Ast::QualifiedColumn {
+            qualifier, name, ..
+        } => Err(PlanError::Bind {
+            span: qualifier.span.merge(name.span),
+            message: format!(
+                "column '{}.{}' must appear in the GROUP BY clause or be used in an aggregate function",
+                qualifier.name, name.name
+            ),
+        }),
         other => bind_aggregates_only(other, keys, aggs, agg_asts, key_asts),
     }
 }
@@ -574,6 +838,7 @@ fn aggregate_type(func: AggFunc, arg: Option<&Expr>) -> Result<DataType, String>
 fn output_name(ast: &Ast, bound: &Expr) -> String {
     match ast {
         Ast::Column(ident) => ident.name.clone(),
+        Ast::QualifiedColumn { name, .. } => name.name.clone(),
         _ => bound.to_string(),
     }
 }
@@ -605,6 +870,18 @@ fn ast_same(a: &Ast, b: &Ast) -> bool {
     use Ast::*;
     match (a, b) {
         (Column(x), Column(y)) => x.name == y.name,
+        (
+            QualifiedColumn {
+                qualifier: xq,
+                name: xn,
+                ..
+            },
+            QualifiedColumn {
+                qualifier: yq,
+                name: yn,
+                ..
+            },
+        ) => xq.name == yq.name && xn.name == yn.name,
         (Number { value: x, .. }, Number { value: y, .. }) => x == y,
         (String { value: x, .. }, String { value: y, .. }) => x == y,
         (Bool { value: x, .. }, Bool { value: y, .. }) => x == y,

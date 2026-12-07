@@ -1,0 +1,15 @@
+-- SELECT l.a, p.b FROM lineitem l JOIN part p ON l.a = p.a
+(query
+  (select
+    (qualified-column l.a)
+    (qualified-column p.b)
+  )
+  (from lineitem AS l)
+  (inner-join
+    (right part AS p)
+    (on
+      (eq
+        (qualified-column l.a)
+        (qualified-column p.a)
+      )
+    )))

@@ -4,8 +4,8 @@
 //! 由 tests/parse.rs 的定点断言钉死。
 
 use crate::ast::{
-    AggFunc, BinaryOp, Direction, Expr, IntervalField, OrderKey, Query, SelectItem, Statement,
-    UnaryOp,
+    AggFunc, BinaryOp, Direction, Expr, IntervalField, JoinKind, OrderKey, Query, SelectItem,
+    Statement, UnaryOp,
 };
 
 pub fn render(stmt: &Statement) -> String {
@@ -60,7 +60,21 @@ fn render_query_into(q: &Query, depth: usize, out: &mut String) {
         }
     }
     out.push_str(&format!("\n{ind})"));
-    out.push_str(&format!("\n{ind}(from {})", ident_text(&q.from.name)));
+    out.push_str(&format!("\n{ind}(from {})", table_ref_text(&q.from)));
+    if let Some(join) = &q.join {
+        let kind = match join.kind {
+            JoinKind::Inner => "inner",
+        };
+        out.push_str(&format!("\n{ind}({kind}-join"));
+        out.push_str(&format!(
+            "\n{}(right {})",
+            indent(depth + 1),
+            table_ref_text(&join.right)
+        ));
+        out.push_str(&format!("\n{}(on", indent(depth + 1)));
+        render_expr_into(&join.on, depth + 2, out);
+        out.push_str(&format!("\n{}))", indent(depth + 1)));
+    }
     if let Some(e) = &q.selection {
         out.push_str(&format!("\n{ind}(where"));
         render_expr_into(e, depth + 1, out);
@@ -85,6 +99,17 @@ fn render_query_into(q: &Query, depth: usize, out: &mut String) {
     }
 }
 
+fn table_ref_text(table: &crate::ast::TableRef) -> String {
+    match &table.alias {
+        Some(alias) => format!(
+            "{} AS {}",
+            ident_text(&table.name.name),
+            ident_text(&alias.name)
+        ),
+        None => ident_text(&table.name.name),
+    }
+}
+
 fn render_order_key_into(key: &OrderKey, depth: usize, out: &mut String) {
     let head = match key.direction {
         Direction::Asc => "asc",
@@ -99,6 +124,13 @@ fn render_expr_into(e: &Expr, depth: usize, out: &mut String) {
     let ind = indent(depth);
     match e {
         Expr::Column(id) => out.push_str(&format!("\n{ind}(column {})", ident_text(&id.name))),
+        Expr::QualifiedColumn {
+            qualifier, name, ..
+        } => out.push_str(&format!(
+            "\n{ind}(qualified-column {}.{})",
+            ident_text(&qualifier.name),
+            ident_text(&name.name)
+        )),
         Expr::Number { value, .. } => out.push_str(&format!("\n{ind}(number {value})")),
         Expr::String { value, .. } => {
             out.push_str(&format!("\n{ind}(string {})", quoted_text(value)))

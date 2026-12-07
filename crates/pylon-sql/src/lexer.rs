@@ -17,6 +17,7 @@ pub enum Tok {
     /// 数字字面量原文（整数或 `整数.小数`，不做任何数值转换）
     Number(String),
     Comma,
+    Dot,
     Star,
     LParen,
     RParen,
@@ -49,6 +50,7 @@ impl Token {
             Tok::Str(s) => format!("string '{s}'"),
             Tok::Number(n) => format!("'{n}'"),
             Tok::Comma => "','".into(),
+            Tok::Dot => "'.'".into(),
             Tok::Star => "'*'".into(),
             Tok::LParen => "'('".into(),
             Tok::RParen => "')'".into(),
@@ -109,6 +111,13 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 i = next;
             }
             b',' => i = push1(&mut tokens, Tok::Comma, i),
+            b'.' if !bytes.get(i + 1).is_some_and(|next| {
+                next == &b'"' || next == &b'_' || next.is_ascii_alphabetic()
+            }) =>
+            {
+                return Err(unexpected_char(source, i));
+            }
+            b'.' => i = push1(&mut tokens, Tok::Dot, i),
             b'*' => i = push1(&mut tokens, Tok::Star, i),
             b'(' => i = push1(&mut tokens, Tok::LParen, i),
             b')' => i = push1(&mut tokens, Tok::RParen, i),

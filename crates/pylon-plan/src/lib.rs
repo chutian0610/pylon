@@ -24,7 +24,7 @@ use pylon_sql::{Direction, Ident, Span, Statement, SyntaxError, render_at};
 use pylon_table::{ScanPlan, TableError, TableFormat, normalize_projection};
 
 pub use logical::AggExpr;
-use logical::LogicalPlan;
+use logical::{LogicalPlan, subtree_has_join};
 
 /// 物理计划：一条线性 Push Pipeline。执行器（pylon-exec）直接消费。
 #[derive(Debug)]
@@ -42,6 +42,12 @@ pub struct Pipeline {
     pub post_aggregate_projection: Option<(Vec<Expr>, SchemaRef)>,
     /// 聚合或投影后的 barrier 排序；`limit` 仅在排序后生效。
     pub sort: Option<SortSpec>,
+    /// 双输入 INNER hash join；单表计划为 None。
+    pub join: Option<JoinSpec>,
+    /// hash join 的 build 侧扫描；`join.is_some()` 时必填。
+    pub build_table: String,
+    pub build_scan: Option<ScanPlan>,
+    pub build_schema: Option<SchemaRef>,
 }
 
 /// 物理聚合描述：先按可求值键分组，再执行聚合函数；输出 schema 为 keys + aggs。
@@ -62,6 +68,15 @@ pub struct SortSpec {
 pub struct SortKey {
     pub expr: Expr,
     pub direction: Direction,
+}
+
+/// 物理 INNER hash join 描述：probe/build key 相对各自输入，residual 相对合并输出。
+#[derive(Debug, Clone)]
+pub struct JoinSpec {
+    pub probe_keys: Vec<Expr>,
+    pub build_keys: Vec<Expr>,
+    pub residual: Option<Expr>,
+    pub schema: SchemaRef,
 }
 
 /// 元数据查询计划：`SHOW TABLES` / `DESCRIBE` 直接查询 TableFormat catalog。
@@ -317,15 +332,7 @@ fn lower_and_optimize_query(
     query: Box<pylon_sql::Query>,
     format: &dyn TableFormat,
 ) -> Result<(LogicalPlan, LogicalPlan), PlanError> {
-    let table = &query.from;
-    let table_schema = format.table_schema(&table.name).map_err(|e| match e {
-        TableError::TableNotFound(_) => PlanError::TableNotFound {
-            ident: table.clone(),
-        },
-        other => PlanError::Table(other),
-    })?;
-
-    let before = lower::lower(&query, table_schema)?;
+    let before = lower::lower(&query, format)?;
     let after = rules::optimize(before.clone());
     Ok((before, after))
 }
@@ -333,6 +340,9 @@ fn lower_and_optimize_query(
 /// 物理 lowering：线性树 → Pipeline。全局 `COUNT(*)` 已接入；GROUP BY、聚合表达式
 /// 与 Sort 仍显式拒绝。
 fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, PlanError> {
+    if subtree_has_join(plan) {
+        return physical_join(plan, format);
+    }
     let mut limit = None;
     let mut aggregate = None;
     let mut sort = None;
@@ -390,6 +400,11 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                 node = input;
             }
             LogicalPlan::Scan { .. } => break,
+            LogicalPlan::Join { .. } => {
+                return Err(PlanError::Internal(
+                    "JOIN entered single-scan lowering".into(),
+                ));
+            }
         }
     }
 
@@ -397,6 +412,173 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
         return Err(PlanError::Internal("physical lowering 丢失 Scan".into()));
     };
     physical_scan(node, limit, aggregate, sort, project, filters, format)
+}
+
+fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, PlanError> {
+    let mut limit = None;
+    let mut aggregate = None;
+    let mut sort = None;
+    let mut project: Option<(Vec<Expr>, SchemaRef)> = None;
+    let mut filters = Vec::new();
+    let mut node = plan;
+    while let Some(next) = unwrap_join_output(
+        node,
+        &mut limit,
+        &mut aggregate,
+        &mut sort,
+        &mut project,
+        &mut filters,
+    ) {
+        node = next;
+    }
+    let LogicalPlan::Join {
+        probe_keys,
+        build_keys,
+        residual,
+        schema,
+        left,
+        right,
+        ..
+    } = node
+    else {
+        return Err(PlanError::Internal("physical lowering 丢失 Join".into()));
+    };
+    let (probe_scan, probe_schema) = scan_for_join(left, format)?;
+    let (build_scan, build_schema) = scan_for_join(right, format)?;
+    let mut ops = filters
+        .into_iter()
+        .map(|predicate| Operator::Filter { predicate })
+        .collect::<Vec<_>>();
+    if let Some((exprs, project_schema)) = &project {
+        if !is_identity_project(exprs, schema.fields().len()) {
+            ops.push(Operator::Project {
+                exprs: exprs.clone(),
+                schema: project_schema.clone(),
+            });
+        }
+    }
+    let output_schema = aggregate.as_ref().map_or_else(
+        || {
+            project
+                .as_ref()
+                .map_or(schema.clone(), |(_, schema)| schema.clone())
+        },
+        |aggregate| aggregate.schema.clone(),
+    );
+    let post_aggregate_projection = aggregate.is_some().then(|| project.clone()).flatten();
+    Ok(Pipeline {
+        table: left.table_name().unwrap_or_default().to_string(),
+        scan: probe_scan,
+        scan_schema: probe_schema.clone(),
+        ops,
+        output_schema,
+        limit,
+        aggregate,
+        post_aggregate_projection,
+        sort,
+        join: Some(JoinSpec {
+            probe_keys: probe_keys.clone(),
+            build_keys: build_keys.clone(),
+            residual: residual.clone(),
+            schema: schema.clone(),
+        }),
+        build_table: right.table_name().unwrap_or_default().to_string(),
+        build_scan: Some(build_scan),
+        build_schema: Some(build_schema),
+    })
+}
+
+fn unwrap_join_output<'a>(
+    node: &'a LogicalPlan,
+    limit: &mut Option<u64>,
+    aggregate: &mut Option<AggregateSpec>,
+    sort: &mut Option<SortSpec>,
+    project: &mut Option<(Vec<Expr>, SchemaRef)>,
+    filters: &mut Vec<Expr>,
+) -> Option<&'a LogicalPlan> {
+    match node {
+        LogicalPlan::Limit { n, input } => {
+            *limit = Some(*n);
+            Some(input)
+        }
+        LogicalPlan::Sort { keys, input, .. } => {
+            *sort = Some(SortSpec {
+                keys: keys
+                    .iter()
+                    .map(|key| SortKey {
+                        expr: key.expr.clone(),
+                        direction: key.direction,
+                    })
+                    .collect(),
+            });
+            Some(input)
+        }
+        LogicalPlan::Aggregate {
+            keys,
+            aggs,
+            schema,
+            input,
+            ..
+        } => {
+            *aggregate = Some(AggregateSpec {
+                keys: keys.iter().map(|key| key.expr.clone()).collect(),
+                aggs: aggs.clone(),
+                schema: schema.clone(),
+            });
+            Some(input)
+        }
+        LogicalPlan::Project {
+            exprs,
+            schema,
+            input,
+        } => {
+            if aggregate.is_none() {
+                *project = Some((
+                    exprs.iter().map(|named| named.expr.clone()).collect(),
+                    schema.clone(),
+                ));
+            }
+            Some(input)
+        }
+        LogicalPlan::Filter { predicate, input } => {
+            filters.push(predicate.clone());
+            Some(input)
+        }
+        LogicalPlan::Join { .. } => None,
+        LogicalPlan::Scan { .. } => None,
+    }
+}
+
+fn scan_for_join(
+    plan: &LogicalPlan,
+    format: &dyn TableFormat,
+) -> Result<(ScanPlan, SchemaRef), PlanError> {
+    let LogicalPlan::Scan {
+        table,
+        columns,
+        table_schema,
+        filters,
+        ..
+    } = plan
+    else {
+        return Err(PlanError::Internal("JOIN input must be a Scan".into()));
+    };
+    let projection = normalize_projection(table, Some(columns), table_schema.fields().len())
+        .map_err(PlanError::Table)?;
+    let scan = format.scan(table, Some(&projection), filters)?;
+    let schema = Arc::new(
+        table_schema
+            .project(&scan.projection)
+            .map_err(|error| PlanError::Internal(error.to_string()))?,
+    );
+    Ok((scan, schema))
+}
+
+fn is_identity_project(exprs: &[Expr], width: usize) -> bool {
+    exprs.len() == width
+        && exprs.iter().enumerate().all(
+            |(index, expr)| matches!(expr, Expr::Column { index: column, .. } if *column == index),
+        )
 }
 
 fn physical_scan(
@@ -477,19 +659,33 @@ fn physical_scan(
         aggregate,
         post_aggregate_projection,
         sort,
+        join: None,
+        build_table: String::new(),
+        build_scan: None,
+        build_schema: None,
     })
 }
 
 /// 列名绑定：精确匹配优先；否则按 ASCII 不区分大小写唯一匹配；多个候选报歧义。
 pub fn resolve_column(schema: &Schema, ident: &Ident) -> Result<usize, PlanError> {
     let fields = schema.fields();
-    if let Some(i) = fields.iter().position(|f| f.name() == &ident.name) {
-        return Ok(i);
+    let mut exact = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name() == &ident.name)
+        .map(|(i, _)| i);
+    if let (Some(index), None) = (exact.next(), exact.next()) {
+        return Ok(index);
+    }
+    if exact.next().is_some() {
+        return Err(PlanError::AmbiguousColumn {
+            ident: ident.clone(),
+        });
     }
     let mut candidates = fields
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.name().eq_ignore_ascii_case(&ident.name))
+        .filter(|(_, field)| field.name().eq_ignore_ascii_case(&ident.name))
         .map(|(i, _)| i);
     match (candidates.next(), candidates.next()) {
         (Some(i), None) => Ok(i),

@@ -25,8 +25,8 @@ use nom::multi::separated_list1;
 use nom::{IResult, Input, Needed, Parser};
 
 use crate::ast::{
-    AggFunc, BinaryOp, Direction, Expr, Ident, IntervalField, Limit, OrderKey, Query, SelectItem,
-    Span, Statement, UnaryOp,
+    AggFunc, BinaryOp, Direction, Expr, Ident, IntervalField, Join, JoinKind, Limit, OrderKey,
+    Query, SelectItem, Span, Statement, TableRef, UnaryOp,
 };
 use crate::error::SyntaxError;
 use crate::lexer::{Tok, Token, tokenize};
@@ -172,7 +172,7 @@ fn to_syntax_error(e: nom::Err<PError>, source: &str) -> SyntaxError {
 /// 别处可作列名（跟随 Trino 的非保留字处理）。
 const KEYWORDS: &[&str] = &[
     "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT", "AND", "OR", "NOT",
-    "IS", "NULL", "BETWEEN", "DATE", "INTERVAL", "TRUE", "FALSE",
+    "IS", "NULL", "BETWEEN", "DATE", "INTERVAL", "TRUE", "FALSE", "AS", "JOIN", "INNER", "ON",
 ];
 
 fn is_keyword(word: &str) -> bool {
@@ -251,7 +251,8 @@ fn parse_query(input: Tokens<'_>) -> PResult<'_, Query> {
     let (rest, distinct) = opt(map(keyword("DISTINCT"), |t: &Token| t.span)).parse(rest)?;
     let (rest, items) = select_list(rest)?;
     let (rest, _) = from_keyword(rest)?;
-    let (rest, from) = ident("table name").parse(rest)?;
+    let (rest, from) = table_ref(rest)?;
+    let (rest, join) = opt(join_clause).parse(rest)?;
     let (rest, selection) = opt(where_clause).parse(rest)?;
     let (rest, group_by) = opt(group_by_clause).parse(rest)?;
     let (rest, order_by) = opt(order_by_clause).parse(rest)?;
@@ -285,12 +286,63 @@ fn parse_query(input: Tokens<'_>) -> PResult<'_, Query> {
             distinct,
             items,
             from,
+            join,
             selection,
             group_by: group_by.unwrap_or_default(),
             order_by: order_by.unwrap_or_default(),
             limit,
         },
     ))
+}
+
+fn table_ref(input: Tokens<'_>) -> PResult<'_, TableRef> {
+    let (rest, name) = cut_after("table name after FROM", ident("table name")).parse(input)?;
+    if is_word(rest.first(), "AS") {
+        let after_as = rest.take_from(1);
+        let (after_as, alias) =
+            cut_after("table alias after AS", ident("table alias")).parse(after_as)?;
+        return Ok((
+            after_as,
+            TableRef {
+                name,
+                alias: Some(alias),
+            },
+        ));
+    }
+    // KEYWORDS 已包含子句和 JOIN 关键字，裸别名不会吞掉 JOIN 或 WHERE。
+    let can_alias = match &rest.first().tok {
+        Tok::Word(word) => !is_keyword(word),
+        Tok::QuotedIdent(_) => true,
+        _ => false,
+    };
+    let alias = if can_alias {
+        let (rest, alias) = ident("table alias").parse(rest)?;
+        Some((rest, alias))
+    } else {
+        None
+    };
+    let rest = alias.as_ref().map_or(rest, |(rest, _)| *rest);
+    let alias = alias.map(|(_, alias)| alias);
+    Ok((rest, TableRef { name, alias }))
+}
+
+fn join_clause(input: Tokens<'_>) -> PResult<'_, Join> {
+    let (rest, kind) = if is_word(input.first(), "JOIN") {
+        (input.take_from(1), JoinKind::Inner)
+    } else if is_word(input.first(), "INNER") {
+        let after_inner = input.take_from(1);
+        let (rest, _) = cut_after("JOIN after INNER", keyword("JOIN")).parse(after_inner)?;
+        (rest, JoinKind::Inner)
+    } else {
+        return expected(
+            input,
+            "JOIN, WHERE, GROUP BY, ORDER BY, LIMIT, or end of input",
+        );
+    };
+    let (rest, right) = cut_after("a table after JOIN", table_ref).parse(rest)?;
+    let (rest, _) = cut_after("ON after the joined table", keyword("ON")).parse(rest)?;
+    let (rest, on) = cut_after("a condition after ON", expr).parse(rest)?;
+    Ok((rest, Join { kind, right, on }))
 }
 
 /// FROM 关键字；错误消息覆盖逗号分隔的另一种合法延续。
@@ -605,13 +657,13 @@ fn expr_primary(input: Tokens<'_>) -> PResult<'_, Expr> {
             };
             Ok((input.take_from(1), e))
         }
-        Tok::QuotedIdent(q) => {
-            let e = Expr::Column(Ident {
+        Tok::QuotedIdent(q) => qualified_or_plain_column(
+            input,
+            Ident {
                 name: q.clone(),
                 span: t.span,
-            });
-            Ok((input.take_from(1), e))
-        }
+            },
+        ),
         Tok::LParen => {
             let after = input.take_from(1);
             let (rest, e) = cut_after("an expression after '('", expr).parse(after)?;
@@ -642,14 +694,36 @@ fn expr_primary(input: Tokens<'_>) -> PResult<'_, Expr> {
             if is_keyword(w) {
                 return expected(input, "an expression");
             }
-            let e = Expr::Column(Ident {
-                name: w.clone(),
-                span: t.span,
-            });
-            Ok((input.take_from(1), e))
+            qualified_or_plain_column(
+                input,
+                Ident {
+                    name: w.clone(),
+                    span: t.span,
+                },
+            )
         }
         _ => expected(input, "an expression"),
     }
+}
+
+fn qualified_or_plain_column<'a>(input: Tokens<'a>, qualifier: Ident) -> PResult<'a, Expr> {
+    let Some(second) = input.second() else {
+        let e = Expr::Column(qualifier);
+        return Ok((input.take_from(1), e));
+    };
+    if second.tok != Tok::Dot {
+        let e = Expr::Column(qualifier);
+        return Ok((input.take_from(1), e));
+    }
+    let after_dot = input.take_from(2);
+    let (rest, name) = cut_after("column name after '.'", ident("column name")).parse(after_dot)?;
+    let span = qualifier.span.merge(name.span);
+    let e = Expr::QualifiedColumn {
+        qualifier,
+        name,
+        span,
+    };
+    Ok((rest, e))
 }
 
 fn date_literal(input: Tokens<'_>) -> PResult<'_, Expr> {

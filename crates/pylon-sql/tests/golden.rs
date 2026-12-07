@@ -12,6 +12,10 @@ use pylon_sql::{parse, pretty};
 /// (名字, SQL)。名字即快照文件名；一个名字对应恰好一个语法构造（综合形态除外）。
 const CASES: &[(&str, &str)] = &[
     ("projection_limit", "SELECT a, b FROM t LIMIT 10"),
+    (
+        "inner_join_alias",
+        "SELECT l.a, p.b FROM lineitem l JOIN part p ON l.a = p.a",
+    ),
     ("wildcard", "SELECT * FROM t"),
     ("wildcard_mixed", "SELECT *, a FROM t"),
     ("arithmetic", "SELECT a + b * c - d / e, (a + b) * c FROM t"),

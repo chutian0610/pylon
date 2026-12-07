@@ -16,8 +16,8 @@ mod parser;
 pub mod pretty;
 
 pub use ast::{
-    AggFunc, BinaryOp, Direction, Expr, Ident, IntervalField, Limit, OrderKey, Query, SelectItem,
-    Span, Statement, UnaryOp,
+    AggFunc, BinaryOp, Direction, Expr, Ident, IntervalField, Join, JoinKind, Limit, OrderKey,
+    Query, SelectItem, Span, Statement, TableRef, UnaryOp,
 };
 pub use error::{LineCol, SyntaxError, line_col, render_at};
 pub use parser::parse;

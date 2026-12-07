@@ -35,12 +35,12 @@ pub fn eval_with_schema(expr: &Expr, morsel: &RecordBatch) -> Result<ArrayRef, E
 fn eval_in(expr: &Expr, morsel: &RecordBatch, schema: &Schema) -> Result<ArrayRef, ExprError> {
     match expr {
         Expr::Column { index, name, .. } => {
-            let field = schema
-                .fields()
-                .get(*index)
-                .ok_or_else(|| ExprError(format!("column {name} (index {index}) not in morsel")))?;
-            let value = morsel.column_by_name(field.name()).cloned();
-            value.ok_or_else(|| ExprError(format!("column {name} (index {index}) not in morsel")))
+            if schema.fields().get(*index).is_none() {
+                return Err(ExprError(format!(
+                    "column {name} (index {index}) not in morsel"
+                )));
+            }
+            Ok(Arc::clone(morsel.column(*index)))
         }
 
         Expr::Literal { value, .. } => Ok(literal_array(value, morsel.num_rows())),

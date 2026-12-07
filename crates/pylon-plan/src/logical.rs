@@ -1,7 +1,8 @@
 //! 逻辑计划：AST lowering 的目标形态，优化规则的重写对象。
 //!
-//! 单表树（M1 无 JOIN）：叶子是 [`LogicalPlan::Scan`]；表达式为
-//! [`pylon_expr::Expr`]（列索引相对各节点输入 schema）。Aggregate/Sort 在 T3 完成
+//! 查询树：单表叶子是 [`LogicalPlan::Scan`]，双表 INNER JOIN 是
+//! [`LogicalPlan::Join`]；表达式为 [`pylon_expr::Expr`]（列索引相对各节点输入
+//! schema）。Aggregate/Sort 在 T3 完成
 //! 逻辑 lowering（explain 可见），物理执行随 T4 加入——因此节点带 span，物理化
 //! 拒绝时能给出带位置的用户错误。
 
@@ -26,6 +27,17 @@ pub enum LogicalPlan {
         /// 原始表 schema（物理 lowering 向 TableFormat 申请扫描时用）
         table_schema: SchemaRef,
         filters: Vec<ScanPredicate>,
+    },
+    /// INNER hash join。输出 schema 为 left schema + right schema；join key 表达式
+    /// 分别相对两侧输入，residual 表达式相对合并输出。
+    Join {
+        probe_keys: Vec<Expr>,
+        build_keys: Vec<Expr>,
+        residual: Option<Expr>,
+        schema: SchemaRef,
+        span: Span,
+        left: Arc<LogicalPlan>,
+        right: Arc<LogicalPlan>,
     },
     Filter {
         predicate: Expr,
@@ -85,6 +97,7 @@ impl LogicalPlan {
     pub fn schema(&self) -> SchemaRef {
         match self {
             LogicalPlan::Scan { schema, .. } => schema.clone(),
+            LogicalPlan::Join { schema, .. } => schema.clone(),
             LogicalPlan::Filter { input, .. } => input.schema(),
             LogicalPlan::Project { schema, .. } => schema.clone(),
             LogicalPlan::Aggregate { schema, .. } => schema.clone(),
@@ -95,13 +108,32 @@ impl LogicalPlan {
 
     pub fn input(&self) -> Option<&Arc<LogicalPlan>> {
         match self {
-            LogicalPlan::Scan { .. } => None,
+            LogicalPlan::Scan { .. } | LogicalPlan::Join { .. } => None,
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. } => Some(input),
         }
+    }
+
+    /// 单表 Scan 的表名；JOIN 计划分别由两侧 Scan 提供。
+    pub fn table_name(&self) -> Option<&str> {
+        match self {
+            LogicalPlan::Scan { table, .. } => Some(table),
+            _ => None,
+        }
+    }
+}
+
+/// 判断子树是否包含 JOIN；优化器用它绕开仍按单 Scan 设计的裁剪/下推规则。
+pub fn subtree_has_join(plan: &LogicalPlan) -> bool {
+    if matches!(plan, LogicalPlan::Join { .. }) {
+        return true;
+    }
+    match plan.input() {
+        Some(input) => subtree_has_join(input),
+        None => false,
     }
 }
 

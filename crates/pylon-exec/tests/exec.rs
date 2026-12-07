@@ -1,8 +1,9 @@
 //! 执行器测试：并行下结果完整且不重复、LIMIT 精确、投影正确、错误不 panic。
 
 use std::collections::HashSet;
+use std::fs::File;
 
-use arrow::array::{Array, AsArray, Decimal128Array, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
 use parquet::arrow::ArrowWriter;
@@ -24,6 +25,122 @@ fn fixture() -> (tempfile::TempDir, ParquetDirFormat) {
     write_fixture_table(dir.path(), "t", SPEC).unwrap();
     let format = ParquetDirFormat::new(dir.path());
     (dir, format)
+}
+
+fn write_join_table(
+    root: &std::path::Path,
+    table: &str,
+    value_column: &str,
+    keys: &[Option<i64>],
+    values: &[Option<i64>],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new(value_column, DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(keys.to_vec())),
+            Arc::new(Int64Array::from(values.to_vec())),
+        ],
+    )?;
+    std::fs::create_dir_all(root.join(table))?;
+    let file = std::fs::File::create(root.join(table).join("part-00.parquet"))?;
+    let mut writer = ArrowWriter::try_new(file, schema, None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+fn join_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
+    let dir = tempfile::tempdir().unwrap();
+    write_join_table(
+        dir.path(),
+        "join_left",
+        "value",
+        &[Some(1), Some(1), Some(2), Some(3), None],
+        &[Some(10), Some(11), Some(20), Some(30), Some(40)],
+    )
+    .unwrap();
+    write_join_table(
+        dir.path(),
+        "join_right",
+        "right_value",
+        &[Some(1), Some(1), Some(2), None, Some(4)],
+        &[Some(100), Some(101), Some(200), Some(900), Some(400)],
+    )
+    .unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    (dir, format)
+}
+
+fn write_composite_join_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
+    let dir = tempfile::tempdir().unwrap();
+    let write_table =
+        |table: &str, columns: [&[Option<i64>]; 3]| -> Result<(), Box<dyn std::error::Error>> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k1", DataType::Int64, true),
+                Field::new("k2", DataType::Int64, true),
+                Field::new(
+                    if table == "join_left" {
+                        "left_value"
+                    } else {
+                        "right_value"
+                    },
+                    DataType::Int64,
+                    true,
+                ),
+            ]));
+            let columns = columns
+                .map(|values| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef)
+                .to_vec();
+            let batch = RecordBatch::try_new(schema.clone(), columns)?;
+            std::fs::create_dir_all(dir.path().join(table))?;
+            let file = File::create(dir.path().join(table).join("part-00.parquet"))?;
+            let mut writer = ArrowWriter::try_new(file, schema, None)?;
+            writer.write(&batch)?;
+            writer.close()?;
+            Ok(())
+        };
+    write_table(
+        "join_left",
+        [
+            &[Some(1), Some(1), Some(2), None],
+            &[Some(10), Some(10), Some(20), Some(30)],
+            &[Some(100), Some(101), Some(200), Some(300)],
+        ],
+    )
+    .unwrap();
+    write_table(
+        "join_right",
+        [
+            &[Some(1), Some(1), Some(2), Some(4)],
+            &[Some(10), Some(10), Some(20), None],
+            &[Some(1000), Some(1001), Some(2000), Some(4000)],
+        ],
+    )
+    .unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    (dir, format)
+}
+
+fn sorted_join_rows(batch: &RecordBatch) -> Vec<(i64, i64)> {
+    let mut rows: Vec<_> = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .map(|value| value.unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let (values, outputs) = (std::mem::take(&mut rows[0]), std::mem::take(&mut rows[1]));
+    values.into_iter().zip(outputs).collect()
 }
 
 fn run(sql: &str, format: &ParquetDirFormat, driver: &PipelineDriver) -> RecordBatch {
@@ -393,6 +510,80 @@ fn sort_selects_top_n_across_all_input_rows() {
     };
     let result = run("SELECT a FROM t ORDER BY a DESC LIMIT 5", &format, &driver);
     assert_eq!(i64s(&result, 0), [22490, 22487, 22484, 22481, 22478]);
+}
+
+#[test]
+fn inner_hash_join_matches_null_keys_on_neither_side() {
+    let (_dir, format) = join_fixture();
+    let sql = "SELECT l.value, r.right_value FROM join_left l JOIN join_right r ON l.k = r.k \
+               AND value < right_value ORDER BY value, right_value LIMIT 10";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["value", "right_value"]);
+    assert_eq!(
+        sorted_join_rows(&result),
+        vec![(10, 100), (10, 101), (11, 100), (11, 101), (20, 200)]
+    );
+}
+
+#[test]
+fn inner_hash_join_supports_composite_and_repeated_keys() {
+    let (_dir, format) = write_composite_join_fixture();
+    let result = run(
+        "SELECT l.left_value, r.right_value FROM join_left l JOIN join_right r \
+         ON l.k1 = r.k1 AND l.k2 = r.k2 ORDER BY left_value, right_value",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["left_value", "right_value"]);
+    assert_eq!(
+        sorted_join_rows(&result),
+        vec![
+            (100, 1000),
+            (100, 1001),
+            (101, 1000),
+            (101, 1001),
+            (200, 2000)
+        ]
+    );
+}
+
+#[test]
+fn inner_hash_join_returns_empty_for_empty_probe_or_build_side() {
+    let (dir, format) = join_fixture();
+    write_join_table(dir.path(), "join_empty", "empty_value", &[], &[]).unwrap();
+    let probe_sql = "SELECT l.empty_value FROM join_empty l JOIN join_right r ON l.k = r.k";
+    assert_eq!(
+        run(probe_sql, &format, &PipelineDriver::default()).num_rows(),
+        0
+    );
+    let build_sql = "SELECT l.value FROM join_left l JOIN join_empty r ON l.k = r.k";
+    assert_eq!(
+        run(build_sql, &format, &PipelineDriver::default()).num_rows(),
+        0
+    );
+}
+
+#[test]
+fn inner_hash_join_supports_self_join_predicates() {
+    let (_dir, format) = join_fixture();
+    let result = run(
+        "SELECT COUNT(*) \
+         FROM join_left l JOIN join_left r ON l.k = r.k \
+         WHERE l.value < r.value",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [1]);
+}
+
+#[test]
+fn inner_hash_join_feeds_aggregation_barrier() {
+    let (_dir, format) = join_fixture();
+    let sql = "SELECT COUNT(*) FROM join_left l JOIN join_right r ON l.k = r.k";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(i64s(&result, 0), [5]);
 }
 
 #[test]

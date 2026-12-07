@@ -47,6 +47,40 @@ fn render_logical(plan: &LogicalPlan, depth: usize, out: &mut String) {
             out.push_str(&format!("{ind}Filter ({predicate})\n"));
             render_logical(input, depth + 1, out);
         }
+        LogicalPlan::Join {
+            probe_keys,
+            build_keys,
+            residual,
+            schema,
+            left,
+            right,
+            ..
+        } => {
+            let probe = probe_keys
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            let build = build_keys
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            let residual = residual
+                .as_ref()
+                .map_or_else(String::new, |expr| format!(" residual=({expr})"));
+            let cols = schema
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>();
+            out.push_str(&format!(
+                "{ind}InnerHashJoin probe=[{}] build=[{}]{residual} [{}]\n",
+                probe.join(", "),
+                build.join(", "),
+                cols.join(", ")
+            ));
+            render_logical(left, depth + 1, out);
+            render_logical(right, depth + 1, out);
+        }
         LogicalPlan::Project { exprs, input, .. } => {
             let items: Vec<String> = exprs
                 .iter()
@@ -111,6 +145,28 @@ pub fn physical(pipeline: &Pipeline) -> String {
         cols.join(", "),
         pipeline.scan.splits.len()
     ));
+    if let Some(join) = &pipeline.join {
+        let probe = join
+            .probe_keys
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let build = join
+            .build_keys
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let residual = join
+            .residual
+            .as_ref()
+            .map_or_else(String::new, |expr| format!(" residual=({expr})"));
+        out.push_str(&format!(
+            "  InnerHashJoin build_table={} probe=[{}] build=[{}]{residual}\n",
+            pipeline.build_table, probe, build
+        ));
+    }
     for op in &pipeline.ops {
         match op {
             Operator::Filter { predicate } => {
