@@ -149,3 +149,41 @@ Q1/Q6 对拍。运行前需要本仓库根目录存在 `.venv`（含 `pyiceberg`
 PYLON_ICEBERG_S3_ENDPOINT=http://<host-ip>:9000 \
   bash scripts/run_tpch_acceptance.sh
 ```
+
+### M2 分布式快速上手（Issue #21）
+
+M2 验收使用本地 Parquet 目录（无需 Docker/Iceberg 环境），一键生成确定性
+TPC-H SF1 形态 `lineitem` 数据、启动静态 worker 拓扑、执行 GROUP BY、
+对拍 local Pylon（有 DuckDB CLI 时也对拍 DuckDB），并输出延迟参考基线：
+
+```bash
+# 2 worker 拓扑（默认），基线写入 docs/benchmarks/m2-sf1.md
+bash scripts/run_m2_acceptance.sh --workers 2 --output docs/benchmarks/m2-sf1.md
+
+# 1 worker 拓扑
+bash scripts/run_m2_acceptance.sh --workers 1
+
+# 固定端口（避免残留 worker 冲突）并保留数据目录
+PYLON_M2_PORT_START=51000 PYLON_M2_KEEP_DATA=1 \
+  bash scripts/run_m2_acceptance.sh --workers 2
+```
+
+等价手工流程：
+
+```bash
+./scripts/cargo.sh build -p pylon -p pylon-worker
+
+# 终端 1/2：启动 worker
+./target/debug/pylon-worker --bind 127.0.0.1:50051 --data-dir <data-dir>
+./target/debug/pylon-worker --bind 127.0.0.1:50052 --data-dir <data-dir>
+
+# 终端 3：coordinator 查询（1W 走远程扫描，2W+ 走 hash shuffle）
+PYLON_WORKERS=127.0.0.1:50051,127.0.0.1:50052 \
+  ./target/debug/pylon --remote --data-dir <data-dir> \
+  "SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity) FROM lineitem \
+   GROUP BY l_returnflag, l_linestatus"
+```
+
+`PYLON_WORKERS` 配置 1 个 worker 时查询走远程扫描路径；配置 2 个及以上时
+GROUP BY 走 partial → hash shuffle（Arrow Flight DoExchange）→ final merge
+路径。worker 不可达时返回用户可见错误（`--check-workers` 或查询时均可触发）。

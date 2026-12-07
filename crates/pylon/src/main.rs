@@ -24,9 +24,9 @@ struct Cli {
     #[arg(long, env = "PYLON_DATA_DIR", default_value = ".", value_name = "DIR")]
     data_dir: PathBuf,
 
-    /// Check the statically configured worker topology, then exit.
-    #[arg(long, env = "PYLON_WORKERS", value_name = "ENDPOINTS")]
-    check_workers: Option<String>,
+    /// Check the statically configured worker topology (PYLON_WORKERS), then exit.
+    #[arg(long)]
+    check_workers: bool,
 
     /// Execute remotely on the first configured worker.
     #[arg(long)]
@@ -35,7 +35,12 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Some(workers) = cli.check_workers {
+    if cli.check_workers {
+        let workers = std::env::var("PYLON_WORKERS").unwrap_or_default();
+        if workers.is_empty() {
+            eprintln!("error: PYLON_WORKERS is required with --check-workers");
+            return ExitCode::from(1);
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
