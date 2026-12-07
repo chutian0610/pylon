@@ -161,3 +161,35 @@ fn fragment_roundtrip_executes_group_by_aggregate() {
     let rows: usize = result.batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, 2);
 }
+
+#[test]
+fn hash_partition_is_stable_and_complete() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("pylon_key_0", DataType::Utf8, true),
+        Field::new("pylon_count", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+        ],
+    )
+    .unwrap();
+    let batch_for_repeatability = batch.clone();
+    let partitions = pylon_distributed::hash_partition_batches(&[batch], 1, 2).unwrap();
+    assert_eq!(partitions.len(), 2);
+    let total: usize = partitions
+        .iter()
+        .map(|p| p.iter().map(|b| b.num_rows()).sum::<usize>())
+        .sum();
+    assert_eq!(total, 4);
+
+    let again =
+        pylon_distributed::hash_partition_batches(&[batch_for_repeatability], 1, 2).unwrap();
+    for (a, b) in partitions.iter().zip(again.iter()) {
+        let a_rows: Vec<usize> = a.iter().map(|batch| batch.num_rows()).collect();
+        let b_rows: Vec<usize> = b.iter().map(|batch| batch.num_rows()).collect();
+        assert_eq!(a_rows, b_rows);
+    }
+}
