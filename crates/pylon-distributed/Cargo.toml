@@ -1,0 +1,17 @@
+[package]
+name = "pylon-distributed"
+description = "Pylon coordinator/worker distribution skeleton"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arrow-flight = { workspace = true }
+futures-util = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+tonic = { workspace = true }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }

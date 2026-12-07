@@ -1,0 +1,15 @@
+[package]
+name = "pylon-worker"
+description = "Pylon worker process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pylon-worker"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+pylon-distributed = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

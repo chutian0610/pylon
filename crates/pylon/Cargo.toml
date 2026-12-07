@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 pylon-sql = { workspace = true }
+pylon-distributed = { workspace = true }
 pylon-table = { workspace = true }
 pylon-plan = { workspace = true }
 pylon-exec = { workspace = true }
