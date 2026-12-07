@@ -752,6 +752,55 @@ async fn one_worker_remote_scan_matches_local_and_duckdb() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_worker_remote_group_by_matches_local_and_duckdb() {
+    let dir = fixture(SPEC);
+    let sql = "SELECT a, COUNT(*), SUM(c), MIN(a), MAX(a) FROM t GROUP BY a";
+    let local_sql = sql.to_string();
+    let local_data_dir = dir.path().to_path_buf();
+    #[allow(clippy::result_large_err)]
+    let local = tokio::task::spawn_blocking(move || run_query(&local_sql, &local_data_dir))
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint = "127.0.0.1:50054".to_string();
+    let data_dir = dir.path().to_path_buf();
+    let worker_endpoint = endpoint.clone();
+    let worker = tokio::spawn(async move {
+        serve_worker(&worker_endpoint, &data_dir)
+            .await
+            .expect("worker should serve until cancelled");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let format = pylon::CatalogConfig::ParquetDir
+        .table_format(dir.path())
+        .unwrap();
+    let sql = sql.to_string();
+    let remote = run_remote_query(&endpoint, &sql, format.as_ref())
+        .await
+        .unwrap();
+    worker.abort();
+
+    assert_eq!(local.schema, remote.schema);
+    let local_rows = normalized_sorted(query_result_rows(&local));
+    let remote_rows = normalized_sorted(plan_query_result_rows(&remote));
+    assert_eq!(local_rows, remote_rows);
+
+    if let Some(duckdb) = duckdb_binary() {
+        let glob = dir.path().join("t").join("*.parquet");
+        let glob = glob.to_str().unwrap();
+        let duck_rows = duckdb_rows(
+            &duckdb,
+            &format!(
+                "SELECT a, COUNT(*), SUM(c), MIN(a), MAX(a) FROM read_parquet('{glob}') GROUP BY a"
+            ),
+        );
+        assert_eq!(remote_rows, normalized_sorted(duck_rows));
+    } else if std::env::var_os("PYLON_REQUIRE_DUCKDB").is_some() {
+        panic!("PYLON_REQUIRE_DUCKDB is set but duckdb was not found");
+    }
+}
+
 fn query_result_rows(result: &pylon::QueryResult) -> Vec<Vec<String>> {
     let text = pylon::output::render_table(&result.schema, &result.batches).unwrap();
     parse_table(&text).1
