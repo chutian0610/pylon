@@ -1,0 +1,38 @@
+docs/agents/issue-tracker.md
+  s_0d722e13cd3ce3::t_7c06064fd7c65d 36-39
+scripts/run_m1_acceptance.sh
+  s_0d722e13cd3ce3::t_884ce9cbfefc9c 5
+  s_0d722e13cd3ce3::t_7c06064fd7c65d 6-9
+scripts/run_tpch_acceptance.sh
+  s_0d722e13cd3ce3::t_884ce9cbfefc9c 5
+README.md
+  s_0d722e13cd3ce3::t_7c06064fd7c65d 10,91-99,105,150
+.github/workflows/ci.yml
+  s_0d722e13cd3ce3::t_7c06064fd7c65d 17-19
+  s_0d722e13cd3ce3::t_9042c3eb8fca32 1-16
+scripts/check_env.sh
+  s_0d722e13cd3ce3::t_884ce9cbfefc9c 1-38
+scripts/cargo.sh
+  s_0d722e13cd3ce3::t_884ce9cbfefc9c 1-5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bef224a6f77acc885c7069fcf41ef9c491133e9a",
+  "prompts": {},
+  "sessions": {
+    "s_0d722e13cd3ce3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23be3-b179-76b0-a640-16230274ce29",
+        "model": "zhipu/glm-5.3-flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_7c06064fd7c65d": 46,
+    "t_884ce9cbfefc9c": 46,
+    "t_9042c3eb8fca32": 46
+  }
+}
