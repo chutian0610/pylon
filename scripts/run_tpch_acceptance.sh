@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCALE_FACTOR="${PYLON_TPCH_SCALE_FACTOR:-1}"
+./scripts/check_env.sh
 if [[ -f .env ]]; then
   set -a
   source .env

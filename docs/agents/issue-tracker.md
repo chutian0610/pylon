@@ -33,6 +33,10 @@ Create a GitHub issue.
 
 Run `gh issue view <number> --comments`.
 
+## Implementation loop
+
+Before implementing a ticket, fetch it again and verify it remains open, agent-ready, and unblocked. After a PR merges, sync the local base branch, verify the linked ticket closed, and update status surfaces that still name the completed phase before selecting the next ticket.
+
 ## Wayfinding operations
 
 Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.
