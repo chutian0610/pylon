@@ -1071,3 +1071,43 @@ async fn two_worker_remote_group_by_matches_local_and_one_worker() {
         panic!("PYLON_REQUIRE_DUCKDB is set but duckdb was not found");
     }
 }
+
+#[test]
+fn check_workers_reports_unreachable_worker_as_user_error() {
+    let out = Command::new(env!("CARGO_BIN_EXE_pylon"))
+        .arg("--check-workers")
+        .env("PYLON_WORKERS", "127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("worker 127.0.0.1:1 is unreachable"), "{err}");
+}
+
+#[test]
+fn check_workers_requires_pylon_workers_env() {
+    let out = Command::new(env!("CARGO_BIN_EXE_pylon"))
+        .arg("--check-workers")
+        .env_remove("PYLON_WORKERS")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("PYLON_WORKERS is required"), "{err}");
+}
+
+#[test]
+fn remote_query_with_unreachable_worker_returns_user_error() {
+    let dir = fixture(SPEC);
+    let out = Command::new(env!("CARGO_BIN_EXE_pylon"))
+        .arg("--remote")
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("SELECT a FROM t LIMIT 1")
+        .env("PYLON_WORKERS", "127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("worker 127.0.0.1:1 is unreachable"), "{err}");
+}

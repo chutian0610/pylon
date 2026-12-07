@@ -980,12 +980,8 @@ pub fn partial_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> pylon_plan::A
         }
     }
     let mut keys = Vec::with_capacity(spec.keys.len());
-    for (index, key) in spec.keys.iter().enumerate() {
-        keys.push(Expr::column(
-            index,
-            &format!("pylon_key_{index}"),
-            key.data_type(),
-        ));
+    for key in &spec.keys {
+        keys.push(key.clone());
     }
     pylon_plan::AggregateSpec {
         keys,
@@ -1193,7 +1189,14 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                         right: Box::new(count_as_f64),
                         data_type: DataType::Float64,
                     };
-                    exprs.push(divided);
+                    exprs.push(if divided.data_type() == agg.data_type {
+                        divided
+                    } else {
+                        Expr::Cast {
+                            expr: Box::new(divided),
+                            to: agg.data_type.clone(),
+                        }
+                    });
                     merge_column += 2;
                 }
                 _ => {
