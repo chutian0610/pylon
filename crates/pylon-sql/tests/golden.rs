@@ -16,6 +16,19 @@ const CASES: &[(&str, &str)] = &[
         "inner_join_alias",
         "SELECT l.a, p.b FROM lineitem l JOIN part p ON l.a = p.a",
     ),
+    (
+        "left_outer_join_alias",
+        "SELECT l.a, p.b FROM lineitem l LEFT JOIN part p ON l.a = p.a",
+    ),
+    (
+        "right_outer_join_alias",
+        "SELECT l.a, p.b FROM lineitem l RIGHT OUTER JOIN part p ON l.a = p.a",
+    ),
+    (
+        "chained_join_alias",
+        "SELECT l.a, p.b, r.c FROM lineitem l JOIN part p ON l.a = p.a \
+         LEFT JOIN region r ON p.b = r.a",
+    ),
     ("wildcard", "SELECT * FROM t"),
     ("wildcard_mixed", "SELECT *, a FROM t"),
     ("arithmetic", "SELECT a + b * c - d / e, (a + b) * c FROM t"),

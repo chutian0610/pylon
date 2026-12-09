@@ -1,0 +1,24 @@
+-- SELECT l.a, p.b, r.c FROM lineitem l JOIN part p ON l.a = p.a LEFT JOIN region r ON p.b = r.a
+(query
+  (select
+    (qualified-column l.a)
+    (qualified-column p.b)
+    (qualified-column r.c)
+  )
+  (from lineitem AS l)
+  (inner-join
+    (right part AS p)
+    (on
+      (eq
+        (qualified-column l.a)
+        (qualified-column p.a)
+      )
+    ))
+  (left-join
+    (right region AS r)
+    (on
+      (eq
+        (qualified-column p.b)
+        (qualified-column r.a)
+      )
+    )))

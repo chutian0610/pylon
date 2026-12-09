@@ -31,6 +31,7 @@ pub fn fold_constants(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         LogicalPlan::Scan { .. } => plan,
         LogicalPlan::Join {
+            kind,
             probe_keys,
             build_keys,
             residual,
@@ -39,6 +40,7 @@ pub fn fold_constants(plan: LogicalPlan) -> LogicalPlan {
             left,
             right,
         } => LogicalPlan::Join {
+            kind,
             probe_keys: probe_keys.iter().map(fold).collect(),
             build_keys: build_keys.iter().map(fold).collect(),
             residual: residual.map(|expr| fold(&expr)),

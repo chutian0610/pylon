@@ -125,6 +125,36 @@ fn write_composite_join_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
     (dir, format)
 }
 
+fn write_third_join_table(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("third_key", DataType::Int64, true),
+        Field::new("third_value", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![
+                Some(10),
+                Some(20),
+                Some(30),
+                Some(50),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(1000),
+                Some(2000),
+                Some(3000),
+                Some(5000),
+            ])),
+        ],
+    )?;
+    std::fs::create_dir_all(root.join("join_third"))?;
+    let file = std::fs::File::create(root.join("join_third").join("part-00.parquet"))?;
+    let mut writer = ArrowWriter::try_new(file, schema, None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
 fn sorted_join_rows(batch: &RecordBatch) -> Vec<(i64, i64)> {
     let mut rows: Vec<_> = batch
         .columns()
@@ -141,6 +171,33 @@ fn sorted_join_rows(batch: &RecordBatch) -> Vec<(i64, i64)> {
         .collect();
     let (values, outputs) = (std::mem::take(&mut rows[0]), std::mem::take(&mut rows[1]));
     values.into_iter().zip(outputs).collect()
+}
+
+fn sorted_optional_join_rows(
+    batch: &RecordBatch,
+    left: usize,
+    right: usize,
+) -> Vec<(Option<i64>, Option<i64>)> {
+    let left = batch
+        .column(left)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let right = batch
+        .column(right)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let mut rows = (0..batch.num_rows())
+        .map(|row| {
+            (
+                (!left.is_null(row)).then(|| left.value(row)),
+                (!right.is_null(row)).then(|| right.value(row)),
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
 }
 
 fn run(sql: &str, format: &ParquetDirFormat, driver: &PipelineDriver) -> RecordBatch {
@@ -584,6 +641,172 @@ fn inner_hash_join_feeds_aggregation_barrier() {
     let result = run(sql, &format, &PipelineDriver::default());
     assert_eq!(result.num_rows(), 1);
     assert_eq!(i64s(&result, 0), [5]);
+}
+
+#[test]
+fn left_hash_join_preserves_rows_without_residual_match() {
+    let (_dir, format) = join_fixture();
+    let sql = "SELECT l.k, r.right_value FROM join_left l LEFT JOIN join_right r \
+               ON l.k = r.k AND l.value < r.right_value \
+               LIMIT 20";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["k", "right_value"]);
+    assert_eq!(sorted_optional_join_rows(&result, 0, 1), {
+        let mut rows = vec![
+            (Some(1), Some(100)),
+            (Some(1), Some(101)),
+            (Some(1), Some(100)),
+            (Some(1), Some(101)),
+            (Some(2), Some(200)),
+            (Some(3), None),
+            (None, None),
+        ];
+        rows.sort();
+        rows
+    });
+}
+
+#[test]
+fn right_hash_join_matches_swapped_left_and_appends_unmatched_build_rows() {
+    let (_dir, format) = join_fixture();
+    let sql = "SELECT r.k, l.value FROM join_left l RIGHT JOIN join_right r \
+               ON l.k = r.k";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["k", "value"]);
+    assert_eq!(sorted_optional_join_rows(&result, 0, 1), {
+        let mut rows = vec![
+            (Some(1), Some(10)),
+            (Some(1), Some(10)),
+            (Some(1), Some(11)),
+            (Some(1), Some(11)),
+            (Some(2), Some(20)),
+            (None, None),
+            (Some(4), None),
+        ];
+        rows.sort();
+        rows
+    });
+}
+
+#[test]
+fn chained_hash_joins_plan_and_execute_three_tables() {
+    let (dir, format) = join_fixture();
+    write_third_join_table(dir.path()).unwrap();
+    let sql = "SELECT l.value, r.right_value, t.third_value \
+               FROM join_left l JOIN join_right r ON l.k = r.k \
+               JOIN join_third t ON l.value = t.third_key \
+               ORDER BY value, right_value";
+    let pipeline = plan(sql, &format).unwrap();
+    assert_eq!(pipeline.join_stages.len(), 2);
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["value", "right_value", "third_value"]);
+    assert_eq!(
+        result
+            .columns()
+            .iter()
+            .map(|column| column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .map(|value| value.unwrap())
+                .collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        vec![
+            vec![10, 10, 20],
+            vec![100, 101, 200],
+            vec![1000, 1000, 2000],
+        ]
+    );
+}
+
+#[test]
+fn right_join_semantics_equal_swapped_left_join() {
+    let (_dir, format) = join_fixture();
+    let right = run(
+        "SELECT l.value, r.right_value FROM join_left l RIGHT JOIN join_right r ON l.k = r.k",
+        &format,
+        &PipelineDriver::default(),
+    );
+    let swapped_left = run(
+        "SELECT l.value, r.right_value FROM join_right r LEFT JOIN join_left l ON r.k = l.k",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&right), names(&swapped_left));
+    assert_eq!(
+        sorted_optional_join_rows(&right, 0, 1),
+        sorted_optional_join_rows(&swapped_left, 0, 1)
+    );
+}
+
+#[test]
+fn left_hash_join_feeds_aggregation_barrier() {
+    let (_dir, format) = join_fixture();
+    let result = run(
+        "SELECT COUNT(*), COUNT(r.right_value) FROM join_left l LEFT JOIN join_right r \
+         ON l.k = r.k",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)", "count(right_value)"]);
+    assert_eq!(
+        result
+            .columns()
+            .iter()
+            .map(|column| column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0))
+            .collect::<Vec<_>>(),
+        [7, 5]
+    );
+}
+
+#[test]
+fn left_hash_join_composes_filter_project_aggregate_sort_limit() {
+    let (_dir, format) = join_fixture();
+    let result = run(
+        "SELECT l.k, COUNT(*), SUM(l.value + r.right_value) \
+         FROM join_left l LEFT JOIN join_right r \
+         ON l.k = r.k AND l.value < r.right_value \
+         WHERE l.k IS NOT NULL \
+         GROUP BY l.k \
+         ORDER BY count(*) DESC, k ASC \
+         LIMIT 2",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(
+        names(&result),
+        ["k", "count(*)", "sum(value + right_value)",]
+    );
+    assert_eq!(i64s(&result, 0), [1, 2]);
+    assert_eq!(i64s(&result, 1), [4, 1]);
+    assert_eq!(i64s(&result, 2), [444, 220]);
+}
+
+#[test]
+fn right_join_with_residual_semantics_equal_swapped_left_join() {
+    let (_dir, format) = join_fixture();
+    let right = run(
+        "SELECT l.value, r.right_value FROM join_left l RIGHT JOIN join_right r \
+         ON l.k = r.k AND l.value < r.right_value",
+        &format,
+        &PipelineDriver::default(),
+    );
+    let swapped_left = run(
+        "SELECT l.value, r.right_value FROM join_right r LEFT JOIN join_left l \
+         ON r.k = l.k AND l.value < r.right_value",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&right), names(&swapped_left));
+    assert_eq!(
+        sorted_optional_join_rows(&right, 0, 1),
+        sorted_optional_join_rows(&swapped_left, 0, 1)
+    );
 }
 
 #[test]

@@ -21,7 +21,7 @@
 
 use nom::combinator::{cut, map, opt};
 use nom::error::{ErrorKind, ParseError};
-use nom::multi::separated_list1;
+use nom::multi::{many0, separated_list1};
 use nom::{IResult, Input, Needed, Parser};
 
 use crate::ast::{
@@ -172,7 +172,8 @@ fn to_syntax_error(e: nom::Err<PError>, source: &str) -> SyntaxError {
 /// 别处可作列名（跟随 Trino 的非保留字处理）。
 const KEYWORDS: &[&str] = &[
     "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT", "AND", "OR", "NOT",
-    "IS", "NULL", "BETWEEN", "DATE", "INTERVAL", "TRUE", "FALSE", "AS", "JOIN", "INNER", "ON",
+    "IS", "NULL", "BETWEEN", "DATE", "INTERVAL", "TRUE", "FALSE", "AS", "JOIN", "INNER", "LEFT",
+    "RIGHT", "OUTER", "ON",
 ];
 
 fn is_keyword(word: &str) -> bool {
@@ -252,7 +253,7 @@ fn parse_query(input: Tokens<'_>) -> PResult<'_, Query> {
     let (rest, items) = select_list(rest)?;
     let (rest, _) = from_keyword(rest)?;
     let (rest, from) = table_ref(rest)?;
-    let (rest, join) = opt(join_clause).parse(rest)?;
+    let (rest, joins) = many0(join_clause).parse(rest)?;
     let (rest, selection) = opt(where_clause).parse(rest)?;
     let (rest, group_by) = opt(group_by_clause).parse(rest)?;
     let (rest, order_by) = opt(order_by_clause).parse(rest)?;
@@ -286,7 +287,7 @@ fn parse_query(input: Tokens<'_>) -> PResult<'_, Query> {
             distinct,
             items,
             from,
-            join,
+            joins,
             selection,
             group_by: group_by.unwrap_or_default(),
             order_by: order_by.unwrap_or_default(),
@@ -327,12 +328,38 @@ fn table_ref(input: Tokens<'_>) -> PResult<'_, TableRef> {
 }
 
 fn join_clause(input: Tokens<'_>) -> PResult<'_, Join> {
-    let (rest, kind) = if is_word(input.first(), "JOIN") {
-        (input.take_from(1), JoinKind::Inner)
+    let (rest, kind, kind_span) = if is_word(input.first(), "JOIN") {
+        (input.take_from(1), JoinKind::Inner, input.first().span)
     } else if is_word(input.first(), "INNER") {
         let after_inner = input.take_from(1);
-        let (rest, _) = cut_after("JOIN after INNER", keyword("JOIN")).parse(after_inner)?;
-        (rest, JoinKind::Inner)
+        let (rest, token) = cut_after("JOIN after INNER", keyword("JOIN")).parse(after_inner)?;
+        (rest, JoinKind::Inner, token.span)
+    } else if is_word(input.first(), "LEFT") {
+        let after_left = input.take_from(1);
+        let (after_outer, outer_span) = match opt(keyword("OUTER")).parse(after_left)? {
+            (rest, Some(token)) => (rest, token.span),
+            _ => (after_left, Span::new(0, 0)),
+        };
+        let (rest, token) = cut_after("JOIN after LEFT", keyword("JOIN")).parse(after_outer)?;
+        let kind_span = if outer_span.start == 0 {
+            token.span
+        } else {
+            input.first().span.merge(outer_span).merge(token.span)
+        };
+        (rest, JoinKind::Left, kind_span)
+    } else if is_word(input.first(), "RIGHT") {
+        let after_right = input.take_from(1);
+        let (after_outer, outer_span) = match opt(keyword("OUTER")).parse(after_right)? {
+            (rest, Some(token)) => (rest, token.span),
+            _ => (after_right, Span::new(0, 0)),
+        };
+        let (rest, token) = cut_after("JOIN after RIGHT", keyword("JOIN")).parse(after_outer)?;
+        let kind_span = if outer_span.start == 0 {
+            token.span
+        } else {
+            input.first().span.merge(outer_span).merge(token.span)
+        };
+        (rest, JoinKind::Right, kind_span)
     } else {
         return expected(
             input,
@@ -342,7 +369,15 @@ fn join_clause(input: Tokens<'_>) -> PResult<'_, Join> {
     let (rest, right) = cut_after("a table after JOIN", table_ref).parse(rest)?;
     let (rest, _) = cut_after("ON after the joined table", keyword("ON")).parse(rest)?;
     let (rest, on) = cut_after("a condition after ON", expr).parse(rest)?;
-    Ok((rest, Join { kind, right, on }))
+    Ok((
+        rest,
+        Join {
+            kind,
+            kind_span,
+            right,
+            on,
+        },
+    ))
 }
 
 /// FROM 关键字；错误消息覆盖逗号分隔的另一种合法延续。

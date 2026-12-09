@@ -61,9 +61,11 @@ fn render_query_into(q: &Query, depth: usize, out: &mut String) {
     }
     out.push_str(&format!("\n{ind})"));
     out.push_str(&format!("\n{ind}(from {})", table_ref_text(&q.from)));
-    if let Some(join) = &q.join {
+    for join in &q.joins {
         let kind = match join.kind {
             JoinKind::Inner => "inner",
+            JoinKind::Left => "left",
+            JoinKind::Right => "right",
         };
         out.push_str(&format!("\n{ind}({kind}-join"));
         out.push_str(&format!(

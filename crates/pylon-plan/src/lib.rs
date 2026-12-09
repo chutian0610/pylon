@@ -20,7 +20,7 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use pylon_expr::Expr;
-use pylon_sql::{Direction, Ident, Span, Statement, SyntaxError, render_at};
+use pylon_sql::{Direction, Ident, JoinKind, Span, Statement, SyntaxError, render_at};
 use pylon_table::{ScanPlan, TableError, TableFormat, normalize_projection};
 
 pub use logical::AggExpr;
@@ -42,12 +42,8 @@ pub struct Pipeline {
     pub post_aggregate_projection: Option<(Vec<Expr>, SchemaRef)>,
     /// 聚合或投影后的 barrier 排序；`limit` 仅在排序后生效。
     pub sort: Option<SortSpec>,
-    /// 双输入 INNER hash join；单表计划为 None。
-    pub join: Option<JoinSpec>,
-    /// hash join 的 build 侧扫描；`join.is_some()` 时必填。
-    pub build_table: String,
-    pub build_scan: Option<ScanPlan>,
-    pub build_schema: Option<SchemaRef>,
+    /// 按 SQL 文本顺序排列的完整本地 join 阶段。
+    pub join_stages: Vec<JoinStage>,
 }
 
 /// 物理聚合描述：先按可求值键分组，再执行聚合函数；输出 schema 为 keys + aggs。
@@ -73,10 +69,20 @@ pub struct SortKey {
 /// 物理 INNER hash join 描述：probe/build key 相对各自输入，residual 相对合并输出。
 #[derive(Debug, Clone)]
 pub struct JoinSpec {
+    pub kind: JoinKind,
     pub probe_keys: Vec<Expr>,
     pub build_keys: Vec<Expr>,
     pub residual: Option<Expr>,
     pub schema: SchemaRef,
+}
+
+/// 物理执行中的一个 build 侧 join 阶段；probe 侧是前一阶段（或首表扫描）。
+#[derive(Debug)]
+pub struct JoinStage {
+    pub spec: JoinSpec,
+    pub build_table: String,
+    pub build_scan: Option<ScanPlan>,
+    pub build_schema: Option<SchemaRef>,
 }
 
 /// 元数据查询计划：`SHOW TABLES` / `DESCRIBE` 直接查询 TableFormat catalog。
@@ -436,6 +442,7 @@ fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipelin
         build_keys,
         residual,
         schema,
+        kind,
         left,
         right,
         ..
@@ -443,19 +450,60 @@ fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipelin
     else {
         return Err(PlanError::Internal("physical lowering 丢失 Join".into()));
     };
-    let (probe_scan, probe_schema) = scan_for_join(left, format)?;
-    let (build_scan, build_schema) = scan_for_join(right, format)?;
+    let mut stages = Vec::new();
+    let mut edge: &LogicalPlan = left;
+    while let LogicalPlan::Join {
+        kind,
+        probe_keys,
+        build_keys,
+        residual,
+        schema,
+        left,
+        right,
+        ..
+    } = edge
+    {
+        let (build_scan, build_schema) = scan_for_join(right, format)?;
+        stages.push(JoinStage {
+            spec: JoinSpec {
+                kind: *kind,
+                probe_keys: probe_keys.clone(),
+                build_keys: build_keys.clone(),
+                residual: residual.clone(),
+                schema: schema.clone(),
+            },
+            build_table: right.table_name().unwrap_or_default().to_string(),
+            build_scan: Some(build_scan),
+            build_schema: Some(build_schema),
+        });
+        edge = left;
+    }
+    let (probe_scan, probe_schema) = scan_for_join(edge, format)?;
+    let (root_build_scan, root_build_schema) = scan_for_join(right, format)?;
+    stages.push(JoinStage {
+        spec: JoinSpec {
+            kind: *kind,
+            probe_keys: probe_keys.clone(),
+            build_keys: build_keys.clone(),
+            residual: residual.clone(),
+            schema: schema.clone(),
+        },
+        build_table: right.table_name().unwrap_or_default().to_string(),
+        build_scan: Some(root_build_scan),
+        build_schema: Some(root_build_schema),
+    });
     let mut ops = filters
         .into_iter()
         .map(|predicate| Operator::Filter { predicate })
         .collect::<Vec<_>>();
-    if let Some((exprs, project_schema)) = &project {
-        if !is_identity_project(exprs, schema.fields().len()) {
-            ops.push(Operator::Project {
-                exprs: exprs.clone(),
-                schema: project_schema.clone(),
-            });
-        }
+    if aggregate.is_none()
+        && let Some((exprs, project_schema)) = &project
+        && !is_identity_project(exprs, schema.fields().len())
+    {
+        ops.push(Operator::Project {
+            exprs: exprs.clone(),
+            schema: project_schema.clone(),
+        });
     }
     let output_schema = aggregate.as_ref().map_or_else(
         || {
@@ -476,15 +524,7 @@ fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipelin
         aggregate,
         post_aggregate_projection,
         sort,
-        join: Some(JoinSpec {
-            probe_keys: probe_keys.clone(),
-            build_keys: build_keys.clone(),
-            residual: residual.clone(),
-            schema: schema.clone(),
-        }),
-        build_table: right.table_name().unwrap_or_default().to_string(),
-        build_scan: Some(build_scan),
-        build_schema: Some(build_schema),
+        join_stages: stages,
     })
 }
 
@@ -659,10 +699,7 @@ fn physical_scan(
         aggregate,
         post_aggregate_projection,
         sort,
-        join: None,
-        build_table: String::new(),
-        build_scan: None,
-        build_schema: None,
+        join_stages: Vec::new(),
     })
 }
 

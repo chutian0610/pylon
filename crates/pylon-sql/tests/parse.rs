@@ -121,7 +121,7 @@ fn parses_inner_join_and_table_aliases() {
     let q = query("SELECT l.a, p.b FROM lineitem l JOIN part p ON l.a = p.a");
     assert_eq!(q.from.name, ident("lineitem", 21));
     assert_eq!(q.from.alias, Some(ident("l", 30)));
-    let join = q.join.expect("INNER JOIN should parse");
+    let join = q.joins.first().expect("INNER JOIN should parse");
     assert_eq!(join.kind, pylon_sql::JoinKind::Inner);
     assert_eq!(join.right.name, ident("part", 37));
     assert_eq!(join.right.alias, Some(ident("p", 42)));
@@ -141,6 +141,33 @@ fn parses_inner_join_and_table_aliases() {
             }),
             span: Span::new(47, 56),
         }
+    );
+}
+
+#[test]
+fn parses_chained_inner_outer_joins_and_table_aliases() {
+    let sql = "SELECT l.a, m.b, r.c FROM lineitem l \
+               LEFT JOIN part m ON l.a = m.a \
+               RIGHT OUTER JOIN region r ON m.b = r.a";
+    let q = query(sql);
+    assert_eq!(q.joins.len(), 2);
+    assert_eq!(q.joins[0].kind, pylon_sql::JoinKind::Left);
+    assert_eq!(
+        q.joins[0].right.name,
+        ident("part", sql.find("part").unwrap())
+    );
+    assert_eq!(
+        q.joins[0].right.alias,
+        Some(ident("m", sql.find("m ON").unwrap()))
+    );
+    assert_eq!(q.joins[1].kind, pylon_sql::JoinKind::Right);
+    assert_eq!(
+        q.joins[1].right.name,
+        ident("region", sql.find("region").unwrap())
+    );
+    assert_eq!(
+        q.joins[1].right.alias,
+        Some(ident("r", sql.rfind("r ON").unwrap()))
     );
 }
 
