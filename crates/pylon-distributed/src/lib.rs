@@ -119,7 +119,7 @@ pub fn encode_fragment(
         .iter()
         .map(|split| split.describe())
         .collect::<Vec<_>>();
-    if pipeline.join.is_some() || pipeline.build_scan.is_some() {
+    if !pipeline.join_stages.is_empty() {
         return Err(FragmentError::Encode(
             "distributed fragments do not yet support joins".to_string(),
         ));
@@ -250,10 +250,7 @@ fn rebuild_pipeline(
         aggregate,
         post_aggregate_projection,
         sort: None,
-        join: None,
-        build_table: String::new(),
-        build_scan: None,
-        build_schema: None,
+        join_stages: Vec::new(),
     })
 }
 

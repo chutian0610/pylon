@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use pylon_expr::{Expr, IntervalUnit, Scalar, parse_interval, parse_number, ymd_to_date32};
-use pylon_sql::{AggFunc, Expr as Ast, Ident, Query, SelectItem, Span, UnaryOp};
+use pylon_sql::{AggFunc, Expr as Ast, Ident, JoinKind, Query, SelectItem, Span, UnaryOp};
 use pylon_table::{TableError, TableFormat};
 
 use crate::logical::{AggExpr, LogicalPlan, NamedExpr, schema_of, schema_of_aggregate};
@@ -15,15 +15,7 @@ use crate::{PlanError, resolve_column};
 /// 查询 lowering 入口（语句分派在 [`crate::plan_inner`]，SHOW/DESCRIBE 不走到这）。
 pub(crate) fn lower(query: &Query, format: &dyn TableFormat) -> Result<LogicalPlan, PlanError> {
     let left_schema = bound_table(&query.from.name, format)?;
-    let right = query
-        .join
-        .as_ref()
-        .map(|join| -> Result<(pylon_sql::Join, SchemaRef), PlanError> {
-            let schema = bound_table(&join.right.name, format)?;
-            Ok((join.clone(), schema))
-        })
-        .transpose()?;
-    lower_query(query, left_schema, right)
+    lower_query(query, left_schema, format)
 }
 
 fn bound_table(
@@ -43,34 +35,43 @@ fn bound_table(
 fn lower_query(
     q: &Query,
     left_schema: SchemaRef,
-    join: Option<(pylon_sql::Join, SchemaRef)>,
+    format: &dyn TableFormat,
 ) -> Result<LogicalPlan, PlanError> {
-    let base = if let Some((join_ast, right_schema)) = join {
-        let mut fields = tagged_fields(&left_schema, &source_label(&q.from));
+    let mut current_schema = Arc::new(arrow::datatypes::Schema::new(tagged_fields(
+        &left_schema,
+        &source_label(&q.from),
+    )));
+    let mut current = scan_plan(&q.from.name, left_schema, &source_label(&q.from));
+    for join_ast in &q.joins {
+        let right_schema = bound_table(&join_ast.right.name, format)?;
+        let mut fields = current_schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
         fields.extend(tagged_fields(&right_schema, &source_label(&join_ast.right)));
         let schema = Arc::new(arrow::datatypes::Schema::new(fields));
         let on = bind_expr(&join_ast.on, &schema)?;
         let span = join_ast.span();
         let (probe_keys, build_keys, residual) =
-            extract_hash_join(on, left_schema.fields().len(), span)?;
-        let join = LogicalPlan::Join {
+            extract_hash_join(on, current_schema.fields().len(), span, join_ast.kind)?;
+        current = LogicalPlan::Join {
+            kind: join_ast.kind,
             probe_keys,
             build_keys,
             residual,
             schema: schema.clone(),
             span,
-            left: Arc::new(scan_plan(&q.from.name, left_schema, &source_label(&q.from))),
+            left: Arc::new(current),
             right: Arc::new(scan_plan(
                 &join_ast.right.name,
                 right_schema,
                 &source_label(&join_ast.right),
             )),
         };
-        apply_where(&join, q)?
-    } else {
-        let scan = scan_plan(&q.from.name, left_schema, &source_label(&q.from));
-        apply_where(&scan, q)?
-    };
+        current_schema = schema;
+    }
+    let base = apply_where(&current, q)?;
 
     // 聚合模式：SELECT 里出现聚合，或有 GROUP BY
     let agg_mode = !q.group_by.is_empty() || q.items.iter().any(item_has_aggregate);
@@ -304,6 +305,7 @@ fn extract_hash_join(
     on: Expr,
     left_width: usize,
     span: Span,
+    kind: JoinKind,
 ) -> Result<HashJoinKeyExtraction, PlanError> {
     let mut conjuncts = Vec::new();
     split_conjuncts(on, &mut conjuncts);
@@ -346,8 +348,14 @@ fn extract_hash_join(
     if probe_keys.is_empty() {
         return Err(PlanError::Bind {
             span,
-            message: "INNER JOIN requires at least one equality predicate between the two inputs"
-                .into(),
+            message: format!(
+                "{} JOIN requires at least one equality predicate between the two inputs",
+                match kind {
+                    JoinKind::Inner => "INNER",
+                    JoinKind::Left => "LEFT",
+                    JoinKind::Right => "RIGHT",
+                }
+            ),
         });
     }
     Ok((

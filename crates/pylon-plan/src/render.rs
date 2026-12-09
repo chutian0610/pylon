@@ -48,6 +48,7 @@ fn render_logical(plan: &LogicalPlan, depth: usize, out: &mut String) {
             render_logical(input, depth + 1, out);
         }
         LogicalPlan::Join {
+            kind,
             probe_keys,
             build_keys,
             residual,
@@ -72,8 +73,13 @@ fn render_logical(plan: &LogicalPlan, depth: usize, out: &mut String) {
                 .iter()
                 .map(|field| field.name().clone())
                 .collect::<Vec<_>>();
+            let name = match kind {
+                pylon_sql::JoinKind::Inner => "InnerHashJoin",
+                pylon_sql::JoinKind::Left => "LeftHashJoin",
+                pylon_sql::JoinKind::Right => "RightHashJoin",
+            };
             out.push_str(&format!(
-                "{ind}InnerHashJoin probe=[{}] build=[{}]{residual} [{}]\n",
+                "{ind}{name} probe=[{}] build=[{}]{residual} [{}]\n",
                 probe.join(", "),
                 build.join(", "),
                 cols.join(", ")
@@ -145,7 +151,8 @@ pub fn physical(pipeline: &Pipeline) -> String {
         cols.join(", "),
         pipeline.scan.splits.len()
     ));
-    if let Some(join) = &pipeline.join {
+    for stage in &pipeline.join_stages {
+        let join = &stage.spec;
         let probe = join
             .probe_keys
             .iter()
@@ -162,9 +169,14 @@ pub fn physical(pipeline: &Pipeline) -> String {
             .residual
             .as_ref()
             .map_or_else(String::new, |expr| format!(" residual=({expr})"));
+        let name = match join.kind {
+            pylon_sql::JoinKind::Inner => "InnerHashJoin",
+            pylon_sql::JoinKind::Left => "LeftHashJoin",
+            pylon_sql::JoinKind::Right => "RightHashJoin",
+        };
         out.push_str(&format!(
-            "  InnerHashJoin build_table={} probe=[{}] build=[{}]{residual}\n",
-            pipeline.build_table, probe, build
+            "  {name} build_table={} probe=[{}] build=[{}]{residual}\n",
+            stage.build_table, probe, build
         ));
     }
     for op in &pipeline.ops {

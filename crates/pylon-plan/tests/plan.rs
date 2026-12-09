@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use pylon_plan::{
     Operator, PlanError, execute_metadata, plan, plan_explain, plan_metadata, render,
 };
-use pylon_sql::{AggFunc, Span};
+use pylon_sql::{AggFunc, JoinKind, Span};
 use pylon_table::testing::{FixtureSpec, write_fixture_table};
 use pylon_table::{ParquetDirFormat, ScanPlan, TableError, TableFormat};
 
@@ -107,16 +107,43 @@ fn inner_join_plans_probe_and_build_scans() {
     )
     .unwrap();
     assert_eq!(pipeline.table, "join_left");
-    assert_eq!(pipeline.build_table, "join_right");
-    let join = pipeline.join.as_ref().unwrap();
+    let join = &pipeline.join_stages[0].spec;
     assert_eq!(join.probe_keys.len(), 1);
     assert_eq!(join.build_keys.len(), 1);
-    assert!(pipeline.build_scan.is_some());
+    assert!(pipeline.join_stages[0].build_scan.is_some());
     let text = physical_text(
         "SELECT l.a FROM join_left l JOIN join_right r ON l.a = r.a",
         &format,
     );
     assert!(text.contains("InnerHashJoin"), "{text}");
+}
+
+#[test]
+fn chained_join_plans_one_stage_per_join_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    for table in ["join_left", "join_middle", "join_right"] {
+        write_fixture_table(
+            dir.path(),
+            table,
+            FixtureSpec {
+                files: 1,
+                rows_per_file: 1,
+            },
+        )
+        .unwrap();
+    }
+    let format = ParquetDirFormat::new(dir.path());
+    let pipeline = plan(
+        "SELECT l.a FROM join_left l JOIN join_middle m ON l.a = m.a \
+         LEFT JOIN join_right r ON m.a = r.a",
+        &format,
+    )
+    .unwrap();
+    assert_eq!(pipeline.join_stages.len(), 2);
+    assert_eq!(pipeline.join_stages[0].spec.kind, JoinKind::Inner);
+    assert_eq!(pipeline.join_stages[1].spec.kind, JoinKind::Left);
+    assert_eq!(pipeline.join_stages[0].build_table, "join_middle");
+    assert_eq!(pipeline.join_stages[1].build_table, "join_right");
 }
 
 #[test]
@@ -353,6 +380,20 @@ fn join_key_type_mismatch_is_a_positional_bind_error() {
     );
     let rendered = err.render(sql);
     assert!(rendered.contains("line 1, column 31"), "{rendered}");
+}
+
+#[test]
+fn outer_join_without_equality_has_positional_error() {
+    let (_dir, format) = fixture();
+    let sql = "SELECT a FROM t x LEFT JOIN t y ON x.a < y.a";
+    let error = plan(sql, &format).unwrap_err();
+    assert!(
+        matches!(&error, PlanError::Bind { message, .. }
+            if message.contains("LEFT JOIN requires")),
+        "{error:?}"
+    );
+    let rendered = error.render(sql);
+    assert!(rendered.contains("line 1, column 24"), "{rendered}");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! 逻辑计划：AST lowering 的目标形态，优化规则的重写对象。
 //!
-//! 查询树：单表叶子是 [`LogicalPlan::Scan`]，双表 INNER JOIN 是
+//! 查询树：单表叶子是 [`LogicalPlan::Scan`]，左深 JOIN 链是嵌套的
 //! [`LogicalPlan::Join`]；表达式为 [`pylon_expr::Expr`]（列索引相对各节点输入
 //! schema）。Aggregate/Sort 在 T3 完成
 //! 逻辑 lowering（explain 可见），物理执行随 T4 加入——因此节点带 span，物理化
@@ -28,9 +28,10 @@ pub enum LogicalPlan {
         table_schema: SchemaRef,
         filters: Vec<ScanPredicate>,
     },
-    /// INNER hash join。输出 schema 为 left schema + right schema；join key 表达式
+    /// hash join。输出 schema 为 left schema + right schema；join key 表达式
     /// 分别相对两侧输入，residual 表达式相对合并输出。
     Join {
+        kind: pylon_sql::JoinKind,
         probe_keys: Vec<Expr>,
         build_keys: Vec<Expr>,
         residual: Option<Expr>,

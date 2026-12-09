@@ -1,8 +1,8 @@
 //! 自有 AST。节点都带 [`Span`]，供 planner 等下游在绑定错误里复用位置信息。
 //!
 //! 范围严格跟随里程碑 SQL 面（ADR-0001）：SELECT 查询（表达式 / WHERE / GROUP BY /
-//! 聚合 / DISTINCT / ORDER BY / LIMIT / 单层 INNER JOIN 和别名）+ SHOW TABLES +
-//! DESCRIBE。OUTER JOIN、子查询、WITH、HAVING、窗口函数明确不在 AST 里。
+//! 聚合 / DISTINCT / ORDER BY / LIMIT / 左深显式 JOIN 和别名）+ SHOW TABLES +
+//! DESCRIBE。子查询、WITH、HAVING、窗口函数明确不在 AST 里。
 
 /// 源文本中的字节区间 `[start, end)`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +57,8 @@ pub struct Query {
     pub distinct: Option<Span>,
     pub items: Vec<SelectItem>,
     pub from: TableRef,
-    /// M3/T1 只保留一层 INNER JOIN；链式 JOIN 由后续 OUTER JOIN 工单扩展
-    pub join: Option<Join>,
+    /// 显式 JOIN 边，按 SQL 文本顺序形成左深链。
+    pub joins: Vec<Join>,
     /// WHERE 谓词
     pub selection: Option<Expr>,
     /// GROUP BY 键（空 = 无 GROUP BY，全局聚合留给 planner 判定合法性）
@@ -76,7 +76,7 @@ impl Query {
             .distinct
             .into_iter()
             .chain(self.items.iter().map(SelectItem::span))
-            .chain(self.join.iter().map(Join::span))
+            .chain(self.joins.iter().map(Join::span))
             .chain(self.selection.iter().map(Expr::span))
             .chain(self.group_by.iter().map(Expr::span))
             .chain(self.order_by.iter().map(|k| k.expr.span()))
@@ -103,26 +103,29 @@ impl TableRef {
     }
 }
 
-/// 显式 `INNER JOIN`；SQL 中的裸 `JOIN` 也归一为 Inner。
+/// 显式 JOIN 边；SQL 中的裸 `JOIN` 也归一为 Inner。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Join {
     pub kind: JoinKind,
+    /// kind 关键字的位置；裸 `JOIN` 用空 span
+    pub kind_span: Span,
     pub right: TableRef,
     pub on: Expr,
 }
 
 impl Join {
     pub fn span(&self) -> Span {
-        let join_span = match self.kind {
-            JoinKind::Inner => Span::new(0, 0),
-        };
-        join_span.merge(self.right.span()).merge(self.on.span())
+        self.kind_span
+            .merge(self.right.span())
+            .merge(self.on.span())
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
