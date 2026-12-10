@@ -1,0 +1,14 @@
+-- SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) AND NOT EXISTS (SELECT 1 FROM v WHERE v.a = t.a)
+(query
+  (select
+    (column a)
+  )
+  (from t)
+  (where
+    (and
+      (exists
+        (subquery))
+      (not-exists
+        (subquery))
+    )
+  ))

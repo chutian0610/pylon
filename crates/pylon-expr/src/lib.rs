@@ -16,6 +16,7 @@ pub mod serde;
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::datatypes::DataType;
 use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
@@ -33,6 +34,32 @@ impl From<arrow::error::ArrowError> for ExprError {
         ExprError(e.to_string())
     }
 }
+
+/// 共享执行结果；planner 绑定，executor 在主 pipeline 开始前物化。
+#[derive(Debug, Clone)]
+pub struct SharedBool(Arc<AtomicBool>);
+
+impl SharedBool {
+    pub fn new(value: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(value)))
+    }
+
+    pub fn set(&self, value: bool) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for SharedBool {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for SharedBool {}
 
 /// 绑定后的二元运算符。与 AST 的区别：`Between` 已在绑定期脱糖为两次比较。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +188,18 @@ pub enum Expr {
         right: Box<Expr>,
         data_type: DataType,
     },
+    Like {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+    },
+    Case {
+        when_thens: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
+    },
+    Subquery {
+        value: SharedBool,
+    },
 }
 
 impl Expr {
@@ -171,6 +210,11 @@ impl Expr {
             Expr::Cast { to, .. } => to.clone(),
             Expr::Not { .. } | Expr::IsNull { .. } => DataType::Boolean,
             Expr::Binary { data_type, .. } => data_type.clone(),
+            Expr::Like { .. } => DataType::Boolean,
+            Expr::Case { when_thens, .. } => when_thens
+                .first()
+                .map_or(DataType::Null, |(_, r)| r.data_type()),
+            Expr::Subquery { .. } => DataType::Boolean,
         }
     }
 
@@ -311,6 +355,23 @@ fn collect_refs(expr: &Expr, out: &mut Vec<usize>) {
             collect_refs(left, out);
             collect_refs(right, out);
         }
+        Expr::Like { expr, pattern, .. } => {
+            collect_refs(expr, out);
+            collect_refs(pattern, out);
+        }
+        Expr::Case {
+            when_thens,
+            else_expr,
+        } => {
+            for (c, r) in when_thens {
+                collect_refs(c, out);
+                collect_refs(r, out);
+            }
+            if let Some(e) = else_expr {
+                collect_refs(e, out);
+            }
+        }
+        Expr::Subquery { .. } => {}
     }
 }
 
@@ -348,6 +409,31 @@ impl fmt::Display for Expr {
                 }
                 _ => write!(f, "{left} {} {right}", op.symbol()),
             },
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+            } => {
+                write!(
+                    f,
+                    "({expr} {}LIKE {pattern})",
+                    if *negated { "NOT " } else { "" }
+                )
+            }
+            Expr::Case {
+                when_thens,
+                else_expr,
+            } => {
+                write!(f, "CASE")?;
+                for (c, r) in when_thens {
+                    write!(f, " WHEN {c} THEN {r}")?;
+                }
+                if let Some(e) = else_expr {
+                    write!(f, " ELSE {e}")?;
+                }
+                write!(f, " END")
+            }
+            Expr::Subquery { .. } => write!(f, "EXISTS (subquery)"),
         }
     }
 }

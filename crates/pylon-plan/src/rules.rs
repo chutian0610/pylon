@@ -367,6 +367,28 @@ fn remap_expr(expr: &Expr, map: &std::collections::HashMap<usize, usize>) -> Exp
             right: Box::new(remap_expr(right, map)),
             data_type: data_type.clone(),
         },
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(remap_expr(expr, map)),
+            pattern: Box::new(remap_expr(pattern, map)),
+            negated: *negated,
+        },
+        Expr::Case {
+            when_thens,
+            else_expr,
+        } => Expr::Case {
+            when_thens: when_thens
+                .iter()
+                .map(|(c, r)| (remap_expr(c, map), remap_expr(r, map)))
+                .collect(),
+            else_expr: else_expr.as_ref().map(|e| Box::new(remap_expr(e, map))),
+        },
+        Expr::Subquery { value } => Expr::Subquery {
+            value: value.clone(),
+        },
     }
 }
 

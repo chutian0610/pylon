@@ -102,6 +102,9 @@ fn render_query_into(q: &Query, depth: usize, out: &mut String) {
 }
 
 fn table_ref_text(table: &crate::ast::TableRef) -> String {
+    if table.subquery.is_some() {
+        return "(derived-query)".to_string();
+    }
     match &table.alias {
         Some(alias) => format!(
             "{} AS {}",
@@ -191,6 +194,61 @@ fn render_expr_into(e: &Expr, depth: usize, out: &mut String) {
             out.push_str(&format!("\n{ind})"));
         }
         Expr::CountStar(_) => out.push_str(&format!("\n{ind}(count *)")),
+        Expr::Case {
+            operand,
+            when_thens,
+            else_expr,
+            ..
+        } => {
+            out.push_str(&format!("\n{ind}(case"));
+            if let Some(op) = operand {
+                out.push_str(&format!("\n{}(operand", indent(depth + 1)));
+                render_expr_into(op, depth + 2, out);
+                out.push_str(&format!("\n{})", indent(depth + 1)));
+            }
+            for (cond, result) in when_thens {
+                out.push_str(&format!("\n{}(when", indent(depth + 1)));
+                render_expr_into(cond, depth + 2, out);
+                render_expr_into(result, depth + 2, out);
+                out.push_str(&format!("\n{})", indent(depth + 1)));
+            }
+            if let Some(else_e) = else_expr {
+                out.push_str(&format!("\n{}(else", indent(depth + 1)));
+                render_expr_into(else_e, depth + 2, out);
+                out.push_str(&format!("\n{})", indent(depth + 1)));
+            }
+            out.push_str(&format!("\n{ind})"));
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+            ..
+        } => {
+            let head = if *negated { "not-like" } else { "like" };
+            out.push_str(&format!("\n{ind}({head}"));
+            render_expr_into(expr, depth + 1, out);
+            render_expr_into(pattern, depth + 1, out);
+            out.push_str(&format!("\n{ind})"));
+        }
+        Expr::InList {
+            expr,
+            values,
+            negated,
+            ..
+        } => {
+            let head = if *negated { "not-in" } else { "in" };
+            out.push_str(&format!("\n{ind}({head}"));
+            render_expr_into(expr, depth + 1, out);
+            for value in values {
+                render_expr_into(value, depth + 1, out);
+            }
+            out.push_str(&format!("\n{ind})"));
+        }
+        Expr::Exists { negated, .. } => {
+            let head = if *negated { "not-exists" } else { "exists" };
+            out.push_str(&format!("\n{ind}({head}\n{}(subquery))", indent(depth + 1)));
+        }
     }
 }
 

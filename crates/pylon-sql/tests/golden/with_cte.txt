@@ -1,0 +1,6 @@
+-- WITH x AS (SELECT a FROM t) SELECT a FROM x
+(query
+  (select
+    (column a)
+  )
+  (from x))

@@ -408,6 +408,70 @@ fn invalid_date_literal_is_positional() {
 }
 
 #[test]
+fn case_types_unify_across_numeric_string_date_and_null() {
+    let (_dir, format) = fixture();
+    let schema = |sql: &str| plan(sql, &format).unwrap().output_schema;
+    assert_eq!(
+        schema("SELECT CASE WHEN a = 1 THEN 1 ELSE 2.0 END FROM t")
+            .field(0)
+            .data_type(),
+        &DataType::Decimal128(19, 0)
+    );
+    assert_eq!(
+        schema("SELECT CASE WHEN a = 1 THEN 'x' ELSE NULL END FROM t")
+            .field(0)
+            .data_type(),
+        &DataType::Utf8
+    );
+    assert_eq!(
+        schema("SELECT CASE WHEN a = 1 THEN DATE '2024-01-01' ELSE DATE '2024-12-31' END FROM t")
+            .field(0)
+            .data_type(),
+        &DataType::Date32
+    );
+}
+
+#[test]
+fn incompatible_case_like_and_in_types_have_user_visible_positions() {
+    let (_dir, format) = fixture();
+    let sql = "SELECT CASE WHEN a = 1 THEN 1 ELSE 'x' END FROM t";
+    let err = plan(sql, &format).unwrap_err();
+    assert!(
+        matches!(&err, PlanError::Bind { message, .. } if message.contains("cannot compare Int64 with Utf8")),
+        "{err:?}"
+    );
+    assert!(
+        err.render(sql).contains("line 1, column 8"),
+        "{:?}",
+        err.render(sql)
+    );
+
+    let sql = "SELECT a FROM t WHERE b LIKE 1";
+    let err = plan(sql, &format).unwrap_err();
+    assert!(
+        matches!(&err, PlanError::Bind { message, .. } if message.contains("LIKE pattern must be VARCHAR")),
+        "{err:?}"
+    );
+    assert!(
+        err.render(sql).contains("line 1, column 23"),
+        "{:?}",
+        err.render(sql)
+    );
+
+    let sql = "SELECT a FROM t WHERE a IN (DATE '2024-01-01')";
+    let err = plan(sql, &format).unwrap_err();
+    assert!(
+        matches!(&err, PlanError::Bind { message, .. } if message.contains("cannot compare Int64 with Date32")),
+        "{err:?}"
+    );
+    assert!(
+        err.render(sql).contains("line 1, column 23"),
+        "{:?}",
+        err.render(sql)
+    );
+}
+
+#[test]
 fn aggregates_are_rejected_in_where_and_group_by() {
     let (_dir, format) = fixture();
     let err = plan("SELECT a FROM t WHERE SUM(a) > 1", &format).unwrap_err();

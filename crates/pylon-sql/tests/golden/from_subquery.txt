@@ -1,0 +1,12 @@
+-- SELECT d.a FROM (SELECT a FROM t WHERE a > 1) d WHERE d.a < 10
+(query
+  (select
+    (qualified-column d.a)
+  )
+  (from (derived-query))
+  (where
+    (lt
+      (qualified-column d.a)
+      (number 10)
+    )
+  ))

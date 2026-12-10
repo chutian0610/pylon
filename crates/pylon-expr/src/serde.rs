@@ -141,12 +141,26 @@ pub enum WireExpr {
         right: Box<WireExpr>,
         data_type: WireDataType,
     },
+    Like {
+        expr: Box<WireExpr>,
+        pattern: Box<WireExpr>,
+        negated: bool,
+    },
+    Case {
+        when_thens: Vec<(WireExpr, WireExpr)>,
+        else_expr: Option<Box<WireExpr>>,
+    },
 }
 
 impl TryFrom<&Expr> for WireExpr {
     type Error = arrow::error::ArrowError;
 
     fn try_from(value: &Expr) -> Result<Self, Self::Error> {
+        if let Expr::Subquery { .. } = value {
+            return Err(arrow::error::ArrowError::InvalidArgumentError(
+                "EXISTS subquery expressions cannot cross the wire".to_string(),
+            ));
+        }
         Ok(match value {
             Expr::Column {
                 index,
@@ -187,6 +201,30 @@ impl TryFrom<&Expr> for WireExpr {
                 right: Box::new(WireExpr::try_from(right.as_ref())?),
                 data_type: WireDataType::try_from(data_type)?,
             },
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+            } => Self::Like {
+                expr: Box::new(WireExpr::try_from(expr.as_ref())?),
+                pattern: Box::new(WireExpr::try_from(pattern.as_ref())?),
+                negated: *negated,
+            },
+            Expr::Case {
+                when_thens,
+                else_expr,
+            } => Self::Case {
+                when_thens: when_thens
+                    .iter()
+                    .map(|(when, then)| Ok((WireExpr::try_from(when)?, WireExpr::try_from(then)?)))
+                    .collect::<Result<_, Self::Error>>()?,
+                else_expr: else_expr
+                    .as_ref()
+                    .map(|expr| WireExpr::try_from(expr.as_ref()))
+                    .transpose()?
+                    .map(Box::new),
+            },
+            Expr::Subquery { .. } => unreachable!("checked before expression traversal"),
         })
     }
 }
@@ -234,6 +272,28 @@ impl TryFrom<WireExpr> for Expr {
                 left: Box::new(Expr::try_from(*left)?),
                 right: Box::new(Expr::try_from(*right)?),
                 data_type: DataType::try_from(data_type)?,
+            },
+            WireExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } => Self::Like {
+                expr: Box::new(Expr::try_from(*expr)?),
+                pattern: Box::new(Expr::try_from(*pattern)?),
+                negated,
+            },
+            WireExpr::Case {
+                when_thens,
+                else_expr,
+            } => Self::Case {
+                when_thens: when_thens
+                    .into_iter()
+                    .map(|(when, then)| Ok((Expr::try_from(when)?, Expr::try_from(then)?)))
+                    .collect::<Result<_, Self::Error>>()?,
+                else_expr: else_expr
+                    .map(|expr| Expr::try_from(*expr))
+                    .transpose()?
+                    .map(Box::new),
             },
         })
     }

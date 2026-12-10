@@ -1073,6 +1073,7 @@ impl PipelineDriver {
         if pipeline.limit == Some(0) {
             return Ok(Vec::new());
         }
+        self.materialize_subqueries(pipeline)?;
         if pipeline.join_stages.is_empty() {
             return self.run_linear(pipeline);
         }
@@ -1080,11 +1081,26 @@ impl PipelineDriver {
     }
 
     #[allow(clippy::result_large_err)]
+    fn materialize_subqueries(&self, pipeline: &Pipeline) -> Result<(), ExecError> {
+        for subquery in &pipeline.subqueries {
+            let batches = self.run(&subquery.pipeline)?;
+            subquery
+                .value
+                .set(batches.iter().any(|batch| batch.num_rows() > 0));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
     fn run_join_stages(&self, pipeline: &Pipeline) -> Result<Vec<RecordBatch>, ExecError> {
         let Some(first_stage) = pipeline.join_stages.first() else {
             return Err(ExecError::Internal("join stages empty".into()));
         };
-        let mut current = self.collect_build_batches(&pipeline.scan.splits)?;
+        let mut current = if let Some(source) = &pipeline.source_pipeline {
+            self.run(source)?
+        } else {
+            self.collect_build_batches(&pipeline.scan.splits)?
+        };
         if current.is_empty() {
             current.push(empty_batch(first_stage.spec.schema.clone())?);
         }
@@ -1097,7 +1113,11 @@ impl PipelineDriver {
                 .build_schema
                 .clone()
                 .ok_or_else(|| ExecError::Internal("join build schema missing".into()))?;
-            let build_batches = self.collect_build_batches(&build_scan.splits)?;
+            let build_batches = if let Some(build_pipeline) = &stage.build_pipeline {
+                self.run(build_pipeline)?
+            } else {
+                self.collect_build_batches(&build_scan.splits)?
+            };
             let state = Arc::new(HashJoinState::new(
                 &stage.spec,
                 build_schema,
@@ -1263,6 +1283,20 @@ impl PipelineDriver {
         let mut output = sink.take_morsels();
         if let Some(aggregate) = state.take_aggregate() {
             output = aggregate.finalize()?;
+            if let Some(predicate) = &pipeline.post_aggregate_filter {
+                output = output
+                    .into_iter()
+                    .map(|batch| {
+                        #[allow(clippy::result_large_err)]
+                        pipeline::eval(
+                            &Operator::Filter {
+                                predicate: predicate.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
                 output = output
                     .into_iter()
@@ -1411,6 +1445,20 @@ impl PipelineDriver {
         let morsels = sink.take_morsels();
         if let Some(aggregate) = state.take_aggregate() {
             let mut batches = aggregate.finalize()?;
+            if let Some(predicate) = &pipeline.post_aggregate_filter {
+                batches = batches
+                    .into_iter()
+                    .map(|batch| {
+                        #[allow(clippy::result_large_err)]
+                        pipeline::eval(
+                            &Operator::Filter {
+                                predicate: predicate.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
                 batches = batches
                     .into_iter()

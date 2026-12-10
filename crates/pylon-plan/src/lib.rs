@@ -25,6 +25,8 @@ use pylon_table::{ScanPlan, TableError, TableFormat, normalize_projection};
 
 pub use logical::AggExpr;
 use logical::{LogicalPlan, subtree_has_join};
+use lower::SubqueryLogicalPlan;
+pub use pylon_expr::SharedBool;
 
 /// 物理计划：一条线性 Push Pipeline。执行器（pylon-exec）直接消费。
 #[derive(Debug)]
@@ -44,6 +46,12 @@ pub struct Pipeline {
     pub sort: Option<SortSpec>,
     /// 按 SQL 文本顺序排列的完整本地 join 阶段。
     pub join_stages: Vec<JoinStage>,
+    /// 聚合 barrier 后的 HAVING 过滤。
+    pub post_aggregate_filter: Option<Expr>,
+    /// 单引用 CTE probe 侧子计划；执行时替代主 Scan。
+    pub source_pipeline: Option<Box<Pipeline>>,
+    /// 非相关 EXISTS 子计划；主 pipeline 开始前物化共享布尔值。
+    pub subqueries: Vec<SubqueryPipeline>,
 }
 
 /// 物理聚合描述：先按可求值键分组，再执行聚合函数；输出 schema 为 keys + aggs。
@@ -83,6 +91,15 @@ pub struct JoinStage {
     pub build_table: String,
     pub build_scan: Option<ScanPlan>,
     pub build_schema: Option<SchemaRef>,
+    /// build 侧为 CTE/derived source 时的子计划。
+    pub build_pipeline: Option<Box<Pipeline>>,
+}
+
+/// 可执行 EXISTS 子计划及其共享结果。
+#[derive(Debug)]
+pub struct SubqueryPipeline {
+    pub value: SharedBool,
+    pub pipeline: Pipeline,
 }
 
 /// 元数据查询计划：`SHOW TABLES` / `DESCRIBE` 直接查询 TableFormat catalog。
@@ -162,10 +179,10 @@ pub fn plan(sql: &str, format: &dyn TableFormat) -> Result<Pipeline, PlanError> 
         PlannedStatement {
             kind: PlannedStatementKind::Query(query),
             ..
-        } => Ok(physical(
-            &lower_and_optimize_query(query, format)?.1,
-            format,
-        )?),
+        } => {
+            let bound = lower_and_optimize_query(query, format)?;
+            Ok(physical(&bound.after, format, &bound.subqueries)?)
+        }
         PlannedStatement {
             kind: PlannedStatementKind::Metadata(plan),
             ..
@@ -188,11 +205,11 @@ pub fn plan_explain(sql: &str, format: &dyn TableFormat) -> Result<ExplainPlan, 
             kind: PlannedStatementKind::Query(query),
             ..
         } => {
-            let (before, after) = lower_and_optimize_query(query, format)?;
-            let pipeline = physical(&after, format);
+            let bound = lower_and_optimize_query(query, format)?;
+            let pipeline = physical(&bound.after, format, &bound.subqueries);
             Ok(ExplainPlan {
-                logical_before: before,
-                logical_after: after,
+                logical_before: bound.before,
+                logical_after: bound.after,
                 pipeline,
             })
         }
@@ -333,27 +350,44 @@ pub struct ExplainPlan {
     pub pipeline: Result<Pipeline, PlanError>,
 }
 
+struct OptimizedQuery {
+    before: LogicalPlan,
+    after: LogicalPlan,
+    subqueries: Vec<SubqueryLogicalPlan>,
+}
+
 /// 绑定并优化已解析查询，返回优化前后两级逻辑计划。
 fn lower_and_optimize_query(
     query: Box<pylon_sql::Query>,
     format: &dyn TableFormat,
-) -> Result<(LogicalPlan, LogicalPlan), PlanError> {
-    let before = lower::lower(&query, format)?;
+) -> Result<OptimizedQuery, PlanError> {
+    let bound = lower::lower(&query, format)?;
+    let before = bound.logical.clone();
     let after = rules::optimize(before.clone());
-    Ok((before, after))
+    Ok(OptimizedQuery {
+        before,
+        after,
+        subqueries: bound.subqueries,
+    })
 }
 
 /// 物理 lowering：线性树 → Pipeline。全局 `COUNT(*)` 已接入；GROUP BY、聚合表达式
 /// 与 Sort 仍显式拒绝。
-fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, PlanError> {
+fn physical(
+    plan: &LogicalPlan,
+    format: &dyn TableFormat,
+    subqueries: &[SubqueryLogicalPlan],
+) -> Result<Pipeline, PlanError> {
     if subtree_has_join(plan) {
-        return physical_join(plan, format);
+        return physical_join(plan, format, subqueries);
     }
     let mut limit = None;
     let mut aggregate = None;
     let mut sort = None;
     let mut project: Option<(Vec<Expr>, SchemaRef)> = None;
-    let mut filters: Vec<Expr> = Vec::new();
+    let mut pre_aggregate_filters: Vec<Expr> = Vec::new();
+    let mut above_aggregate_filters: Vec<Expr> = Vec::new();
+    let mut post_aggregate_filter = None;
     let mut node = plan;
 
     loop {
@@ -376,7 +410,11 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                 }
             }
             LogicalPlan::Filter { predicate, input } => {
-                filters.push(predicate.clone());
+                if aggregate.is_some() {
+                    pre_aggregate_filters.push(predicate.clone());
+                } else {
+                    above_aggregate_filters.push(predicate.clone());
+                }
                 node = input;
             }
             LogicalPlan::Aggregate {
@@ -390,6 +428,10 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
                     keys: keys.iter().map(|key| key.expr.clone()).collect(),
                     aggs: aggs.clone(),
                     schema: schema.clone(),
+                });
+                post_aggregate_filter = above_aggregate_filters.drain(..).reduce(|left, right| {
+                    Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                        .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
                 });
                 node = input;
             }
@@ -417,15 +459,36 @@ fn physical(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, Pl
     let LogicalPlan::Scan { .. } = node else {
         return Err(PlanError::Internal("physical lowering 丢失 Scan".into()));
     };
-    physical_scan(node, limit, aggregate, sort, project, filters, format)
+    let pipeline_filters = if aggregate.is_some() {
+        pre_aggregate_filters.clone()
+    } else {
+        above_aggregate_filters
+    };
+    physical_scan(
+        node,
+        limit,
+        aggregate,
+        sort,
+        project,
+        pipeline_filters,
+        post_aggregate_filter,
+        subqueries,
+        format,
+    )
 }
 
-fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipeline, PlanError> {
+fn physical_join(
+    plan: &LogicalPlan,
+    format: &dyn TableFormat,
+    subqueries: &[SubqueryLogicalPlan],
+) -> Result<Pipeline, PlanError> {
     let mut limit = None;
     let mut aggregate = None;
     let mut sort = None;
     let mut project: Option<(Vec<Expr>, SchemaRef)> = None;
-    let mut filters = Vec::new();
+    let mut pre_aggregate_filters = Vec::new();
+    let mut above_aggregate_filters = Vec::new();
+    let mut post_aggregate_filter = None;
     let mut node = plan;
     while let Some(next) = unwrap_join_output(
         node,
@@ -433,21 +496,13 @@ fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipelin
         &mut aggregate,
         &mut sort,
         &mut project,
-        &mut filters,
+        &mut pre_aggregate_filters,
+        &mut above_aggregate_filters,
+        &mut post_aggregate_filter,
     ) {
         node = next;
     }
-    let LogicalPlan::Join {
-        probe_keys,
-        build_keys,
-        residual,
-        schema,
-        kind,
-        left,
-        right,
-        ..
-    } = node
-    else {
+    let LogicalPlan::Join { left, .. } = node else {
         return Err(PlanError::Internal("physical lowering 丢失 Join".into()));
     };
     let mut stages = Vec::new();
@@ -463,39 +518,59 @@ fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipelin
         ..
     } = edge
     {
-        let (build_scan, build_schema) = scan_for_join(right, format)?;
-        stages.push(JoinStage {
-            spec: JoinSpec {
-                kind: *kind,
-                probe_keys: probe_keys.clone(),
-                build_keys: build_keys.clone(),
-                residual: residual.clone(),
-                schema: schema.clone(),
-            },
-            build_table: right.table_name().unwrap_or_default().to_string(),
-            build_scan: Some(build_scan),
-            build_schema: Some(build_schema),
-        });
+        stages.push(join_stage(
+            *kind,
+            probe_keys,
+            build_keys,
+            residual.as_ref(),
+            schema,
+            right,
+            format,
+            &[],
+        )?);
         edge = left;
     }
-    let (probe_scan, probe_schema) = scan_for_join(edge, format)?;
-    let (root_build_scan, root_build_schema) = scan_for_join(right, format)?;
-    stages.push(JoinStage {
-        spec: JoinSpec {
-            kind: *kind,
-            probe_keys: probe_keys.clone(),
-            build_keys: build_keys.clone(),
-            residual: residual.clone(),
-            schema: schema.clone(),
-        },
-        build_table: right.table_name().unwrap_or_default().to_string(),
-        build_scan: Some(root_build_scan),
-        build_schema: Some(root_build_schema),
-    });
-    let mut ops = filters
-        .into_iter()
-        .map(|predicate| Operator::Filter { predicate })
-        .collect::<Vec<_>>();
+    let LogicalPlan::Join {
+        kind,
+        probe_keys,
+        build_keys,
+        residual,
+        schema,
+        right,
+        ..
+    } = node
+    else {
+        return Err(PlanError::Internal("JOIN chain lost its root".into()));
+    };
+    stages.push(join_stage(
+        *kind,
+        probe_keys,
+        build_keys,
+        residual.as_ref(),
+        schema,
+        right,
+        format,
+        subqueries,
+    )?);
+    let source_pipeline = if matches!(**left, LogicalPlan::Scan { .. } | LogicalPlan::Join { .. }) {
+        None
+    } else {
+        Some(Box::new(physical(left, format, &[])?))
+    };
+    let (probe_scan, probe_schema) = if source_pipeline.is_some() {
+        let schema = left.schema();
+        (empty_scan_plan(&schema), schema)
+    } else {
+        scan_for_scan(scan_leaf(left), format)?
+    };
+    let mut ops = if aggregate.is_some() {
+        pre_aggregate_filters
+    } else {
+        above_aggregate_filters
+    }
+    .into_iter()
+    .map(|predicate| Operator::Filter { predicate })
+    .collect::<Vec<_>>();
     if aggregate.is_none()
         && let Some((exprs, project_schema)) = &project
         && !is_identity_project(exprs, schema.fields().len())
@@ -515,7 +590,10 @@ fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipelin
     );
     let post_aggregate_projection = aggregate.is_some().then(|| project.clone()).flatten();
     Ok(Pipeline {
-        table: left.table_name().unwrap_or_default().to_string(),
+        table: source_pipeline.as_ref().map_or_else(
+            || left.table_name().unwrap_or_default().to_string(),
+            |_| "*cte*".to_string(),
+        ),
         scan: probe_scan,
         scan_schema: probe_schema.clone(),
         ops,
@@ -525,16 +603,45 @@ fn physical_join(plan: &LogicalPlan, format: &dyn TableFormat) -> Result<Pipelin
         post_aggregate_projection,
         sort,
         join_stages: stages,
+        post_aggregate_filter,
+        source_pipeline,
+        subqueries: subquery_pipelines(subqueries, format)?,
     })
 }
 
+fn scan_leaf(plan: &LogicalPlan) -> &LogicalPlan {
+    let mut current = plan;
+    while let LogicalPlan::Join { left, .. } = current {
+        current = left;
+    }
+    current
+}
+
+fn subquery_pipelines(
+    subqueries: &[SubqueryLogicalPlan],
+    format: &dyn TableFormat,
+) -> Result<Vec<SubqueryPipeline>, PlanError> {
+    subqueries
+        .iter()
+        .map(|subquery| {
+            Ok(SubqueryPipeline {
+                value: subquery.value.clone(),
+                pipeline: physical(&subquery.logical, format, &subquery.children)?,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn unwrap_join_output<'a>(
     node: &'a LogicalPlan,
     limit: &mut Option<u64>,
     aggregate: &mut Option<AggregateSpec>,
     sort: &mut Option<SortSpec>,
     project: &mut Option<(Vec<Expr>, SchemaRef)>,
-    filters: &mut Vec<Expr>,
+    pre_aggregate_filters: &mut Vec<Expr>,
+    above_aggregate_filters: &mut Vec<Expr>,
+    post_aggregate_filter: &mut Option<Expr>,
 ) -> Option<&'a LogicalPlan> {
     match node {
         LogicalPlan::Limit { n, input } => {
@@ -565,6 +672,10 @@ fn unwrap_join_output<'a>(
                 aggs: aggs.clone(),
                 schema: schema.clone(),
             });
+            *post_aggregate_filter = above_aggregate_filters.drain(..).reduce(|left, right| {
+                Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                    .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
+            });
             Some(input)
         }
         LogicalPlan::Project {
@@ -581,7 +692,11 @@ fn unwrap_join_output<'a>(
             Some(input)
         }
         LogicalPlan::Filter { predicate, input } => {
-            filters.push(predicate.clone());
+            if aggregate.is_some() {
+                pre_aggregate_filters.push(predicate.clone());
+            } else {
+                above_aggregate_filters.push(predicate.clone());
+            }
             Some(input)
         }
         LogicalPlan::Join { .. } => None,
@@ -589,7 +704,51 @@ fn unwrap_join_output<'a>(
     }
 }
 
-fn scan_for_join(
+#[allow(clippy::too_many_arguments)]
+fn join_stage(
+    kind: JoinKind,
+    probe_keys: &[Expr],
+    build_keys: &[Expr],
+    residual: Option<&Expr>,
+    schema: &SchemaRef,
+    right: &LogicalPlan,
+    format: &dyn TableFormat,
+    subqueries: &[SubqueryLogicalPlan],
+) -> Result<JoinStage, PlanError> {
+    let (build_scan, build_schema, build_pipeline) = match right {
+        LogicalPlan::Scan { .. } => {
+            let (scan, schema) = scan_for_scan(right, format)?;
+            (Some(scan), Some(schema), None)
+        }
+        _ => (
+            None,
+            None,
+            Some(Box::new(physical(right, format, subqueries)?)),
+        ),
+    };
+    Ok(JoinStage {
+        spec: JoinSpec {
+            kind,
+            probe_keys: probe_keys.to_vec(),
+            build_keys: build_keys.to_vec(),
+            residual: residual.cloned(),
+            schema: schema.clone(),
+        },
+        build_table: right.table_name().unwrap_or_default().to_string(),
+        build_scan,
+        build_schema,
+        build_pipeline,
+    })
+}
+
+fn empty_scan_plan(schema: &SchemaRef) -> ScanPlan {
+    ScanPlan {
+        projection: (0..schema.fields().len()).collect(),
+        splits: Vec::new(),
+    }
+}
+
+fn scan_for_scan(
     plan: &LogicalPlan,
     format: &dyn TableFormat,
 ) -> Result<(ScanPlan, SchemaRef), PlanError> {
@@ -621,6 +780,7 @@ fn is_identity_project(exprs: &[Expr], width: usize) -> bool {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn physical_scan(
     plan: &LogicalPlan,
     limit: Option<u64>,
@@ -628,6 +788,8 @@ fn physical_scan(
     sort: Option<SortSpec>,
     project: Option<(Vec<Expr>, SchemaRef)>,
     filters: Vec<Expr>,
+    post_aggregate_filter: Option<Expr>,
+    subqueries: &[SubqueryLogicalPlan],
     format: &dyn TableFormat,
 ) -> Result<Pipeline, PlanError> {
     let LogicalPlan::Scan {
@@ -700,6 +862,9 @@ fn physical_scan(
         post_aggregate_projection,
         sort,
         join_stages: Vec::new(),
+        post_aggregate_filter,
+        source_pipeline: None,
+        subqueries: subquery_pipelines(subqueries, format)?,
     })
 }
 

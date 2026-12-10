@@ -1,0 +1,36 @@
+-- SELECT CASE WHEN a = 1 THEN 'one' ELSE 'other' END FROM t WHERE b LIKE 'x%' AND a IN (1, 2) AND a NOT IN (3)
+(query
+  (select
+    (case
+      (when
+        (eq
+          (column a)
+          (number 1)
+        )
+        (string 'one')
+      )
+      (else
+        (string 'other')
+      )
+    )
+  )
+  (from t)
+  (where
+    (and
+      (and
+        (like
+          (column b)
+          (string 'x%')
+        )
+        (in
+          (column a)
+          (number 1)
+          (number 2)
+        )
+      )
+      (not-in
+        (column a)
+        (number 3)
+      )
+    )
+  ))

@@ -15,6 +15,7 @@ use arrow::array::IntervalMonthDayNanoArray;
 use arrow::array::RecordBatch;
 use arrow::array::StringArray;
 use arrow::compute::cast;
+use arrow::compute::concat;
 use arrow::compute::kernels::boolean;
 use arrow::compute::kernels::cmp;
 use arrow::compute::kernels::numeric;
@@ -83,6 +84,101 @@ fn eval_in(expr: &Expr, morsel: &RecordBatch, schema: &Schema) -> Result<ArrayRe
             let r = eval_in(right, morsel, schema)?;
             binary_op(*op, l.as_ref(), r.as_ref())
         }
+
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let value = eval_in(expr, morsel, schema)?;
+            let pat = eval_in(pattern, morsel, schema)?;
+            let matched = arrow::compute::kernels::comparison::like(&value, &pat)
+                .map_err(|e| ExprError(format!("LIKE: {e}")))?;
+            if *negated {
+                Ok(Arc::new(boolean::not(&matched)?))
+            } else {
+                Ok(Arc::new(matched))
+            }
+        }
+
+        Expr::Case {
+            when_thens,
+            else_expr,
+        } => {
+            if morsel.num_rows() == 0 {
+                let empty = match when_thens.first().map(|(_, result)| result) {
+                    Some(result) => eval_in(result, morsel, schema)?,
+                    None => Arc::new(arrow::array::new_null_array(
+                        &when_thens
+                            .first()
+                            .map_or(DataType::Null, |(_, result)| result.data_type()),
+                        0,
+                    )),
+                };
+                return Ok(empty.slice(0, 0));
+            }
+            let mut columns: Vec<Option<ArrayRef>> = vec![None; morsel.num_rows()];
+            let mut remaining: Vec<usize> = (0..morsel.num_rows()).collect();
+            for (cond, result) in when_thens {
+                if remaining.is_empty() {
+                    break;
+                }
+                let mask = eval_in(cond, morsel, schema)?;
+                let mask = mask
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| {
+                        ExprError(format!(
+                            "CASE WHEN expects BOOLEAN, got {}",
+                            mask.data_type()
+                        ))
+                    })?;
+                let result_values = eval_in(result, morsel, schema)?;
+                for &row in &remaining {
+                    if !mask.is_null(row) && mask.value(row) {
+                        let sliced = result_values.slice(row, 1);
+                        columns[row] = Some(Arc::clone(&sliced));
+                    }
+                }
+                remaining.retain(|&row| mask.is_null(row) || !mask.value(row));
+            }
+            let mut fallback: Option<ArrayRef> = None;
+            if let Some(else_e) = else_expr
+                && !remaining.is_empty()
+            {
+                fallback = Some(eval_in(else_e, morsel, schema)?);
+            }
+            let result_type = columns
+                .iter()
+                .flatten()
+                .next()
+                .map(|a| a.data_type().clone())
+                .or_else(|| fallback.as_ref().map(|a| a.data_type().clone()))
+                .unwrap_or(DataType::Null);
+            let mut data = Vec::with_capacity(morsel.num_rows());
+            let fallback_ref = fallback.as_ref();
+            for (row, selected) in columns.into_iter().enumerate() {
+                if let Some(selected) = selected {
+                    data.push(selected);
+                } else {
+                    let sliced = if let Some(fb) = fallback_ref {
+                        fb.slice(row, 1)
+                    } else {
+                        arrow::array::new_null_array(&result_type, 1)
+                    };
+                    data.push(Arc::clone(&sliced));
+                }
+            }
+            let refs: Vec<&dyn arrow::array::Array> = data
+                .iter()
+                .map(|a| a.as_ref() as &dyn arrow::array::Array)
+                .collect();
+            concat(&refs).map_err(|e| ExprError(format!("CASE: {e}")))
+        }
+        Expr::Subquery { value } => Ok(Arc::new(BooleanArray::from(vec![
+            value.get();
+            morsel.num_rows()
+        ]))),
     }
 }
 
