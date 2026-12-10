@@ -267,15 +267,14 @@ impl HashJoinState {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 qualified = matches.clone();
-                let mut offset = 0;
-                for batch in &self.build_batches {
-                    for row in 0..batch.num_rows() {
-                        matched_builds[offset + row] =
-                            matches.iter().any(|(_, build_batch, build_row)| {
-                                *build_batch == offset && *build_row == row
-                            });
-                    }
-                    offset += batch.num_rows();
+                for (_, build_batch, build_row) in matches {
+                    let offset = self
+                        .build_batches
+                        .iter()
+                        .take(build_batch)
+                        .map(|batch| batch.num_rows())
+                        .sum::<usize>();
+                    matched_builds[offset + build_row] = true;
                 }
             }
         }
@@ -1490,6 +1489,40 @@ impl PipelineDriver {
             return Ok(batches);
         }
         Ok(morsels)
+    }
+
+    /// Execute an already-materialized hash join.  Distributed workers use this
+    /// after exchanging hash-key partitions for both join inputs.
+    #[allow(clippy::result_large_err)]
+    pub fn run_prebuilt_hash_join(
+        &self,
+        spec: &JoinSpec,
+        build_schema: SchemaRef,
+        probe_batches: Vec<RecordBatch>,
+        build_batches: Vec<RecordBatch>,
+        ops: &[Operator],
+        output_schema: SchemaRef,
+    ) -> Result<Vec<RecordBatch>, ExecError> {
+        let state = Arc::new(HashJoinState::new(spec, build_schema, build_batches)?);
+        let mut batches = self.run_stage_probe(&state, &probe_batches)?;
+        if spec.kind == pylon_sql::JoinKind::Right {
+            batches.push(state.unmatched_build_output()?);
+        }
+        batches
+            .into_iter()
+            .map(|batch| {
+                let mut batch = batch;
+                for op in ops {
+                    batch = pipeline::eval(op, &batch)?;
+                }
+                if batch.schema() != output_schema {
+                    return Err(ExecError::Internal(
+                        "join projection output differs from planned schema".into(),
+                    ));
+                }
+                Ok(batch)
+            })
+            .collect()
     }
 }
 
