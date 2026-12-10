@@ -25,7 +25,7 @@ use nom::multi::{many0, separated_list1};
 use nom::{IResult, Input, Needed, Parser};
 
 use crate::ast::{
-    AggFunc, BinaryOp, Direction, Expr, Ident, IntervalField, Join, JoinKind, Limit, OrderKey,
+    AggFunc, BinaryOp, Cte, Direction, Expr, Ident, IntervalField, Join, JoinKind, Limit, OrderKey,
     Query, SelectItem, Span, Statement, TableRef, UnaryOp,
 };
 use crate::error::SyntaxError;
@@ -173,7 +173,8 @@ fn to_syntax_error(e: nom::Err<PError>, source: &str) -> SyntaxError {
 const KEYWORDS: &[&str] = &[
     "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT", "AND", "OR", "NOT",
     "IS", "NULL", "BETWEEN", "DATE", "INTERVAL", "TRUE", "FALSE", "AS", "JOIN", "INNER", "LEFT",
-    "RIGHT", "OUTER", "ON",
+    "RIGHT", "OUTER", "ON", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "HAVING", "WITH",
+    "EXISTS",
 ];
 
 fn is_keyword(word: &str) -> bool {
@@ -224,7 +225,7 @@ fn punct<'a>(tok: Tok, what: &'static str) -> impl FnMut(Tokens<'a>) -> PResult<
 
 fn parse_statement(input: Tokens<'_>) -> PResult<'_, Statement> {
     let t = input.first();
-    if is_word(t, "SELECT") {
+    if is_word(t, "SELECT") || is_word(t, "WITH") {
         let (rest, q) = parse_query(input)?;
         Ok((rest, Statement::Query(Box::new(q))))
     } else if is_word(t, "SHOW") {
@@ -248,27 +249,18 @@ fn parse_statement(input: Tokens<'_>) -> PResult<'_, Statement> {
 }
 
 fn parse_query(input: Tokens<'_>) -> PResult<'_, Query> {
-    let (rest, _) = keyword("SELECT").parse(input)?;
-    let (rest, distinct) = opt(map(keyword("DISTINCT"), |t: &Token| t.span)).parse(rest)?;
-    let (rest, items) = select_list(rest)?;
-    let (rest, _) = from_keyword(rest)?;
-    let (rest, from) = table_ref(rest)?;
-    let (rest, joins) = many0(join_clause).parse(rest)?;
-    let (rest, selection) = opt(where_clause).parse(rest)?;
-    let (rest, group_by) = opt(group_by_clause).parse(rest)?;
-    let (rest, order_by) = opt(order_by_clause).parse(rest)?;
-    let (rest, limit) = opt(limit_clause).parse(rest)?;
+    let (rest, q) = parse_query_body(input)?;
     let (rest, _) = opt(punct(Tok::Semi, "';'")).parse(rest)?;
 
     let trailing = rest.first();
     if trailing.tok != Tok::Eof {
-        // 子句有序：只有排在一个已消费子句之后的子句仍可出现
-        const CLAUSES: [&str; 4] = ["WHERE", "GROUP BY", "ORDER BY", "LIMIT"];
+        const CLAUSES: [&str; 5] = ["WHERE", "GROUP BY", "HAVING", "ORDER BY", "LIMIT"];
         let consumed = [
-            selection.is_some(),
-            group_by.is_some(),
-            order_by.is_some(),
-            limit.is_some(),
+            q.selection.is_some(),
+            !q.group_by.is_empty(),
+            q.having.is_some(),
+            !q.order_by.is_empty(),
+            q.limit.is_some(),
         ];
         let next = consumed.iter().rposition(|&c| c).map_or(0, |last| last + 1);
         let mut what: Vec<&str> = CLAUSES[next..].to_vec();
@@ -281,6 +273,23 @@ fn parse_query(input: Tokens<'_>) -> PResult<'_, Query> {
         return Err(nom::Err::Error(PError::expected(trailing, &what)));
     }
 
+    Ok((rest, q))
+}
+
+/// 核心 SELECT 解析（含可选 WITH），不做语句尾检查，CTE 嵌套复用。
+fn parse_query_body(input: Tokens<'_>) -> PResult<'_, Query> {
+    let (rest, with) = opt(with_clause).parse(input)?;
+    let (rest, _) = keyword("SELECT").parse(rest)?;
+    let (rest, distinct) = opt(map(keyword("DISTINCT"), |t: &Token| t.span)).parse(rest)?;
+    let (rest, items) = select_list(rest)?;
+    let (rest, _) = from_keyword(rest)?;
+    let (rest, from) = table_ref(rest)?;
+    let (rest, joins) = many0(join_clause).parse(rest)?;
+    let (rest, selection) = opt(where_clause).parse(rest)?;
+    let (rest, group_by) = opt(group_by_clause).parse(rest)?;
+    let (rest, having) = opt(having_clause).parse(rest)?;
+    let (rest, order_by) = opt(order_by_clause).parse(rest)?;
+    let (rest, limit) = opt(limit_clause).parse(rest)?;
     Ok((
         rest,
         Query {
@@ -290,13 +299,76 @@ fn parse_query(input: Tokens<'_>) -> PResult<'_, Query> {
             joins,
             selection,
             group_by: group_by.unwrap_or_default(),
+            having,
             order_by: order_by.unwrap_or_default(),
             limit,
+            with: with.unwrap_or_default(),
         },
     ))
 }
 
+fn with_clause(input: Tokens<'_>) -> PResult<'_, Vec<Cte>> {
+    let (rest, _) = keyword("WITH").parse(input)?;
+    separated_list1(punct(Tok::Comma, "','"), cut(cte_def)).parse(rest)
+}
+
+fn cte_def(input: Tokens<'_>) -> PResult<'_, Cte> {
+    let (rest, name) = cut_after("CTE name", ident("CTE name")).parse(input)?;
+    let (rest, _) = cut_after("AS after CTE name", keyword("AS")).parse(rest)?;
+    let (rest, _) = cut_after("'(' after AS", punct(Tok::LParen, "'('")).parse(rest)?;
+    let (rest, query) = cut_after("a SELECT after AS (", cut(parse_query_body)).parse(rest)?;
+    let (rest, _) = cut_after("')' after CTE body", punct(Tok::RParen, "')'")).parse(rest)?;
+    let span = name.span.merge(query.span());
+    Ok((
+        rest,
+        Cte {
+            name,
+            query: Box::new(query),
+            span,
+        },
+    ))
+}
+
+fn having_clause(input: Tokens<'_>) -> PResult<'_, Expr> {
+    let (rest, _) = keyword("HAVING").parse(input)?;
+    cut_after("an expression after HAVING", expr).parse(rest)
+}
+
 fn table_ref(input: Tokens<'_>) -> PResult<'_, TableRef> {
+    if input.first().tok == Tok::LParen {
+        let after = input.take_from(1);
+        let (rest, query) = cut_after("a SELECT after '('", cut(parse_query_body)).parse(after)?;
+        let (rest, _) =
+            cut_after("')' after derived table", punct(Tok::RParen, "')'")).parse(rest)?;
+        let span = query.span();
+        let name = Ident {
+            name: String::new(),
+            span,
+        };
+        let can_alias = matches!(
+            &rest.first().tok,
+            Tok::Word(word) if !is_keyword(word)
+        ) || matches!(&rest.first().tok, Tok::QuotedIdent(_));
+        let (rest, alias) = if is_word(rest.first(), "AS") {
+            let after_as = rest.take_from(1);
+            let (after_as, alias) =
+                cut_after("table alias after AS", ident("table alias")).parse(after_as)?;
+            (after_as, Some(alias))
+        } else if can_alias {
+            let (after_alias, alias) = ident("table alias").parse(rest)?;
+            (after_alias, Some(alias))
+        } else {
+            (rest, None)
+        };
+        return Ok((
+            rest,
+            TableRef {
+                name,
+                alias,
+                subquery: Some(Box::new(query)),
+            },
+        ));
+    }
     let (rest, name) = cut_after("table name after FROM", ident("table name")).parse(input)?;
     if is_word(rest.first(), "AS") {
         let after_as = rest.take_from(1);
@@ -307,6 +379,7 @@ fn table_ref(input: Tokens<'_>) -> PResult<'_, TableRef> {
             TableRef {
                 name,
                 alias: Some(alias),
+                subquery: None,
             },
         ));
     }
@@ -324,7 +397,14 @@ fn table_ref(input: Tokens<'_>) -> PResult<'_, TableRef> {
     };
     let rest = alias.as_ref().map_or(rest, |(rest, _)| *rest);
     let alias = alias.map(|(_, alias)| alias);
-    Ok((rest, TableRef { name, alias }))
+    Ok((
+        rest,
+        TableRef {
+            name,
+            alias,
+            subquery: None,
+        },
+    ))
 }
 
 fn join_clause(input: Tokens<'_>) -> PResult<'_, Join> {
@@ -488,6 +568,9 @@ fn expr_not(input: Tokens<'_>) -> PResult<'_, Expr> {
     let t = input.first();
     if is_word(t, "NOT") {
         let rest = input.take_from(1);
+        if is_word(rest.first(), "EXISTS") {
+            return exists_expr(input, true);
+        }
         let (rest, e) = cut_after("an expression after NOT", expr_not).parse(rest)?;
         let span = t.span.merge(e.span());
         return Ok((
@@ -555,6 +638,34 @@ fn expr_predicate(input: Tokens<'_>) -> PResult<'_, Expr> {
             (rest.take_from(1), false)
         } else {
             let after_not = rest.take_from(1);
+            if is_word(after_not.first(), "LIKE") {
+                let after_like = after_not.take_from(1);
+                let (r, pattern) =
+                    cut_after("a pattern after NOT LIKE", expr_additive).parse(after_like)?;
+                let span = left.span().merge(pattern.span());
+                return Ok((
+                    r,
+                    Expr::Like {
+                        expr: Box::new(left),
+                        pattern: Box::new(pattern),
+                        negated: true,
+                        span,
+                    },
+                ));
+            } else if is_word(after_not.first(), "IN") {
+                let after_in = after_not.take_from(1);
+                let (r, values) = in_list_values(after_in)?;
+                let span = left.span().merge(r.first().span);
+                return Ok((
+                    r,
+                    Expr::InList {
+                        expr: Box::new(left),
+                        values,
+                        negated: true,
+                        span,
+                    },
+                ));
+            }
             let (rest, _) = cut_after("BETWEEN after NOT", keyword("BETWEEN")).parse(after_not)?;
             (rest, true)
         };
@@ -575,7 +686,45 @@ fn expr_predicate(input: Tokens<'_>) -> PResult<'_, Expr> {
         ));
     }
 
+    if is_word(t, "LIKE") {
+        let after_like = rest.take_from(1);
+        let (r, pattern) = cut_after("a pattern after LIKE", expr_additive).parse(after_like)?;
+        let span = left.span().merge(pattern.span());
+        return Ok((
+            r,
+            Expr::Like {
+                expr: Box::new(left),
+                pattern: Box::new(pattern),
+                negated: false,
+                span,
+            },
+        ));
+    }
+
+    if is_word(t, "IN") {
+        let after_in = rest.take_from(1);
+        let (r, values) = in_list_values(after_in)?;
+        let span = left.span().merge(r.first().span);
+        return Ok((
+            r,
+            Expr::InList {
+                expr: Box::new(left),
+                values,
+                negated: false,
+                span,
+            },
+        ));
+    }
+
     Ok((rest, left))
+}
+
+fn in_list_values(input: Tokens<'_>) -> PResult<'_, Vec<Expr>> {
+    let (rest, _) = cut_after("'(' after IN", punct(Tok::LParen, "'('")).parse(input)?;
+    let (rest, values) =
+        separated_list1(punct(Tok::Comma, "','"), cut(expr_additive)).parse(rest)?;
+    let (rest, _) = cut_after("')' after IN list", punct(Tok::RParen, "')'")).parse(rest)?;
+    Ok((rest, values))
 }
 
 fn expr_additive(input: Tokens<'_>) -> PResult<'_, Expr> {
@@ -723,6 +872,12 @@ fn expr_primary(input: Tokens<'_>) -> PResult<'_, Expr> {
             if w.eq_ignore_ascii_case("INTERVAL") {
                 return interval_literal(input);
             }
+            if w.eq_ignore_ascii_case("CASE") {
+                return case_expr(input);
+            }
+            if w.eq_ignore_ascii_case("EXISTS") {
+                return exists_expr(input, false);
+            }
             if agg_func(w).is_some() && input.second().is_some_and(|s| s.tok == Tok::LParen) {
                 return aggregate(input);
             }
@@ -739,6 +894,73 @@ fn expr_primary(input: Tokens<'_>) -> PResult<'_, Expr> {
         }
         _ => expected(input, "an expression"),
     }
+}
+
+fn exists_expr(input: Tokens<'_>, negated: bool) -> PResult<'_, Expr> {
+    let start_tok = input.first();
+    let rest = if negated {
+        input.take_from(2)
+    } else {
+        input.take_from(1)
+    };
+    let (rest, _) = cut_after("'(' after EXISTS", punct(Tok::LParen, "'('")).parse(rest)?;
+    let (rest, query) = cut_after("a SELECT after EXISTS (", cut(parse_query_body)).parse(rest)?;
+    let (rest, _) = cut_after("')' after subquery", punct(Tok::RParen, "')'")).parse(rest)?;
+    let span = start_tok.span.merge(rest.first().span);
+    Ok((
+        rest,
+        Expr::Exists {
+            query: Box::new(query),
+            negated,
+            span,
+        },
+    ))
+}
+
+fn case_expr(input: Tokens<'_>) -> PResult<'_, Expr> {
+    let case_tok = input.first();
+    let rest = input.take_from(1);
+    // Simple CASE has operand between CASE and first WHEN
+    let (rest, operand) = if is_word(rest.first(), "WHEN") {
+        (rest, None)
+    } else {
+        let (r, e) = cut_after("an expression after CASE", expr).parse(rest)?;
+        (r, Some(Box::new(e)))
+    };
+    let mut when_thens = Vec::new();
+    let mut cur = rest;
+    while is_word(cur.first(), "WHEN") {
+        let after_when = cur.take_from(1);
+        let (r, cond) = cut_after("an expression after WHEN", expr).parse(after_when)?;
+        let (r, _) = cut_after("THEN after WHEN expression", keyword("THEN")).parse(r)?;
+        let (r, result) = cut_after("an expression after THEN", expr).parse(r)?;
+        when_thens.push((cond, result));
+        cur = r;
+    }
+    if when_thens.is_empty() {
+        return Err(nom::Err::Failure(PError::expected(
+            cur.first(),
+            "WHEN after CASE",
+        )));
+    }
+    let (cur, else_expr) = if is_word(cur.first(), "ELSE") {
+        let after_else = cur.take_from(1);
+        let (r, e) = cut_after("an expression after ELSE", expr).parse(after_else)?;
+        (r, Some(Box::new(e)))
+    } else {
+        (cur, None)
+    };
+    let (cur, end_tok) = cut_after("END after CASE", keyword("END")).parse(cur)?;
+    let span = case_tok.span.merge(end_tok.span);
+    Ok((
+        cur,
+        Expr::Case {
+            operand,
+            when_thens,
+            else_expr,
+            span,
+        },
+    ))
 }
 
 fn qualified_or_plain_column<'a>(input: Tokens<'a>, qualifier: Ident) -> PResult<'a, Expr> {

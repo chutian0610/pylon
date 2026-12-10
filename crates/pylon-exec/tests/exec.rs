@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::fs::File;
 
-use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
 use parquet::arrow::ArrowWriter;
@@ -71,6 +73,38 @@ fn join_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
         &[Some(100), Some(101), Some(200), Some(900), Some(400)],
     )
     .unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    (dir, format)
+}
+
+fn write_language_table(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("amount", DataType::Int64, false),
+    ]));
+    let ids = [Some(1), Some(2), Some(3), Some(4)];
+    let names = [Some("alpha"), None, Some("beta"), Some("gamma")];
+    let amounts = [1, 2, 3, 2];
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(names.to_vec())),
+            Arc::new(Int64Array::from(amounts.to_vec())),
+        ],
+    )?;
+    std::fs::create_dir_all(root.join("language_values"))?;
+    let file = File::create(root.join("language_values").join("part-00.parquet"))?;
+    let mut writer = ArrowWriter::try_new(file, schema, None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+fn language_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
+    let dir = tempfile::tempdir().unwrap();
+    write_language_table(dir.path()).unwrap();
     let format = ParquetDirFormat::new(dir.path());
     (dir, format)
 }
@@ -854,6 +888,167 @@ fn operator_failure_is_reported() {
     }];
     let err = PipelineDriver::default().run(&pipeline).unwrap_err();
     assert!(matches!(err, ExecError::Operator(_)), "{err:?}");
+}
+
+#[test]
+fn case_like_and_in_have_sql_null_and_empty_set_semantics() {
+    let (_dir, format) = language_fixture();
+    let result = run(
+        "SELECT id, CASE WHEN name IS NULL THEN 'missing' \
+         WHEN id = 1 THEN 'first' ELSE 'other' END \
+         FROM language_values WHERE false ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(result.num_rows(), 0);
+
+    let result = run(
+        "SELECT id FROM language_values WHERE name LIKE 'a%' ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [1]);
+
+    let result = run(
+        "SELECT id FROM language_values WHERE name NOT LIKE 'a%' ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [3, 4]);
+
+    let result = run(
+        "SELECT id FROM language_values WHERE id IN (1, NULL) ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [1]);
+
+    let result = run(
+        "SELECT id FROM language_values WHERE id NOT IN (1, NULL) ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(result.num_rows(), 0);
+
+    let result = run(
+        "SELECT id FROM language_values WHERE id IN (99) ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(result.num_rows(), 0);
+}
+
+#[test]
+fn having_filters_after_aggregation_with_empty_and_null_edges() {
+    let (_dir, format) = language_fixture();
+    let result = run(
+        "SELECT amount, COUNT(*) FROM language_values \
+         WHERE name IS NOT NULL GROUP BY amount HAVING COUNT(*) > 0 ORDER BY amount",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["amount", "count(*)"]);
+    assert_eq!(i64s(&result, 0), [1, 2, 3]);
+    assert_eq!(i64s(&result, 1), [1, 1, 1]);
+
+    let result = run(
+        "SELECT amount, COUNT(*) FROM language_values \
+         GROUP BY amount HAVING COUNT(*) > 10 ORDER BY amount",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(result.num_rows(), 0);
+}
+
+#[test]
+fn single_reference_ctes_execute_for_scan_and_join_sources() {
+    let (_dir, format) = language_fixture();
+    let result = run(
+        "WITH filtered AS (SELECT id, name, amount FROM language_values WHERE amount > 1) \
+         SELECT COUNT(*) FROM filtered",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [3]);
+
+    let result = run(
+        "WITH picked AS (SELECT id, amount FROM language_values WHERE amount = 2) \
+         SELECT COUNT(*) FROM picked p JOIN language_values v ON p.id = v.id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [2]);
+
+    let result = run(
+        "WITH empty AS (SELECT id FROM language_values WHERE amount > 99) \
+         SELECT COUNT(*) FROM empty",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [0]);
+}
+
+#[test]
+fn non_correlated_exists_materializes_empty_and_nonempty_subqueries() {
+    let (_dir, format) = language_fixture();
+    let result = run(
+        "SELECT id FROM language_values \
+         WHERE EXISTS (SELECT id FROM language_values WHERE amount = 2) ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [1, 2, 3, 4]);
+
+    let result = run(
+        "SELECT id FROM language_values \
+         WHERE EXISTS (SELECT id FROM language_values WHERE amount = 99) ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(result.num_rows(), 0);
+
+    let result = run(
+        "SELECT id FROM language_values \
+         WHERE NOT EXISTS (SELECT id FROM language_values WHERE amount = 99) \
+         AND EXISTS (SELECT id FROM language_values WHERE amount = 3) ORDER BY id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [1, 2, 3, 4]);
+}
+
+#[test]
+fn from_subqueries_execute_and_preserve_null_and_empty_semantics() {
+    let (_dir, format) = language_fixture();
+    let result = run(
+        "SELECT COUNT(*) FROM (SELECT id, amount FROM language_values WHERE amount > 1) d",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [3]);
+
+    let result = run(
+        "SELECT COUNT(*) FROM (SELECT id FROM language_values WHERE amount = 2) d \
+         JOIN language_values v ON d.id = v.id",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [2]);
+
+    let result = run(
+        "SELECT COUNT(*) FROM (SELECT id FROM language_values WHERE name IS NULL) d",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [1]);
+
+    let result = run(
+        "SELECT COUNT(*) FROM (SELECT id FROM language_values WHERE amount > 99) d",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(i64s(&result, 0), [0]);
 }
 
 #[test]

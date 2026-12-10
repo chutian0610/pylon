@@ -1,0 +1,15 @@
+-- SELECT b, COUNT(*) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY b
+(query
+  (select
+    (column b)
+    (count *)
+  )
+  (from t)
+  (group-by
+    (column b)
+  )
+  (order-by
+    (asc
+      (column b)
+    )
+  ))

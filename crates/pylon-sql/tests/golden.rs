@@ -100,6 +100,25 @@ const CASES: &[(&str, &str)] = &[
          WHERE l_shipdate > DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01' \
          AND l_discount BETWEEN 0.05 - 0.01 AND 0.05 + 0.01 AND l_quantity < 24",
     ),
+    (
+        "case_like_in",
+        "SELECT CASE WHEN a = 1 THEN 'one' ELSE 'other' END \
+         FROM t WHERE b LIKE 'x%' AND a IN (1, 2) AND a NOT IN (3)",
+    ),
+    (
+        "having",
+        "SELECT b, COUNT(*) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY b",
+    ),
+    ("with_cte", "WITH x AS (SELECT a FROM t) SELECT a FROM x"),
+    (
+        "exists_subqueries",
+        "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) \
+         AND NOT EXISTS (SELECT 1 FROM v WHERE v.a = t.a)",
+    ),
+    (
+        "from_subquery",
+        "SELECT d.a FROM (SELECT a FROM t WHERE a > 1) d WHERE d.a < 10",
+    ),
 ];
 
 fn golden_dir() -> PathBuf {

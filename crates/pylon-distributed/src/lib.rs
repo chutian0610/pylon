@@ -251,6 +251,9 @@ fn rebuild_pipeline(
         post_aggregate_projection,
         sort: None,
         join_stages: Vec::new(),
+        post_aggregate_filter: None,
+        source_pipeline: None,
+        subqueries: Vec::new(),
     })
 }
 

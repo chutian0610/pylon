@@ -63,8 +63,12 @@ pub struct Query {
     pub selection: Option<Expr>,
     /// GROUP BY 键（空 = 无 GROUP BY，全局聚合留给 planner 判定合法性）
     pub group_by: Vec<Expr>,
+    /// HAVING 谓词（聚合后过滤）
+    pub having: Option<Expr>,
     pub order_by: Vec<OrderKey>,
     pub limit: Option<Limit>,
+    /// `WITH name AS (SELECT ...)` 前缀 CTE（单引用，非递归）
+    pub with: Vec<Cte>,
 }
 
 impl Query {
@@ -79,6 +83,7 @@ impl Query {
             .chain(self.joins.iter().map(Join::span))
             .chain(self.selection.iter().map(Expr::span))
             .chain(self.group_by.iter().map(Expr::span))
+            .chain(self.having.iter().map(Expr::span))
             .chain(self.order_by.iter().map(|k| k.expr.span()))
             .chain(self.limit.iter().map(|l| l.span));
         for part in parts {
@@ -88,18 +93,36 @@ impl Query {
     }
 }
 
+/// `WITH name AS (SELECT ...)` 中的一条 CTE。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cte {
+    pub name: Ident,
+    pub query: Box<Query>,
+    pub span: Span,
+}
+
 /// FROM 中的表引用。无别名时列仍按原始列名解析；有别名时列名暂不自动限定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableRef {
     pub name: Ident,
     pub alias: Option<Ident>,
+    pub subquery: Option<Box<Query>>,
 }
 
 impl TableRef {
     pub fn span(&self) -> Span {
-        self.alias
-            .as_ref()
-            .map_or(self.name.span, |alias| self.name.span.merge(alias.span))
+        let mut span = if self.subquery.is_some() {
+            Span::new(0, 0)
+        } else {
+            self.name.span
+        };
+        if let Some(subquery) = &self.subquery {
+            span = subquery.span();
+        }
+        if let Some(alias) = &self.alias {
+            span = span.merge(alias.span);
+        }
+        span
     }
 }
 
@@ -235,6 +258,33 @@ pub enum Expr {
         span: Span,
     },
     CountStar(Span),
+    /// `CASE [operand] WHEN v THEN r [WHEN ...] [ELSE default] END`
+    Case {
+        operand: Option<Box<Expr>>,
+        when_thens: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
+        span: Span,
+    },
+    /// `expr [NOT] LIKE 'pattern'`（SQL 通配符 `%` 和 `_`）
+    Like {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+        span: Span,
+    },
+    /// `expr [NOT] IN (v1, v2, ...)`
+    InList {
+        expr: Box<Expr>,
+        values: Vec<Expr>,
+        negated: bool,
+        span: Span,
+    },
+    /// `EXISTS (SELECT ...)` / `NOT EXISTS (SELECT ...)`（无关联子查询）
+    Exists {
+        query: Box<Query>,
+        negated: bool,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -253,6 +303,10 @@ impl Expr {
             | Expr::Between { span, .. }
             | Expr::Aggregate { span, .. } => *span,
             Expr::Null(span) | Expr::CountStar(span) => *span,
+            Expr::Case { span, .. } => *span,
+            Expr::Like { span, .. } => *span,
+            Expr::InList { span, .. } => *span,
+            Expr::Exists { span, .. } => *span,
         }
     }
 }

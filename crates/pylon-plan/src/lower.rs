@@ -1,21 +1,69 @@
 //! AST → LogicalPlan 绑定（analysis）：列名解析、类型推断（含隐式转换物化为
 //! Cast）、聚合提取与 GROUP BY 合法性、BETWEEN 脱糖。所有用户可见错误带 Span。
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
-use pylon_expr::{Expr, IntervalUnit, Scalar, parse_interval, parse_number, ymd_to_date32};
+use pylon_expr::{
+    Expr, IntervalUnit, Scalar, SharedBool, parse_interval, parse_number, ymd_to_date32,
+};
 use pylon_sql::{AggFunc, Expr as Ast, Ident, JoinKind, Query, SelectItem, Span, UnaryOp};
 use pylon_table::{TableError, TableFormat};
 
 use crate::logical::{AggExpr, LogicalPlan, NamedExpr, schema_of, schema_of_aggregate};
 use crate::{PlanError, resolve_column};
 
+/// 绑定后的查询及其顶层非相关子查询计划。
+pub(crate) struct BoundLogicalPlan {
+    pub(crate) logical: LogicalPlan,
+    pub(crate) subqueries: Vec<SubqueryLogicalPlan>,
+}
+
+pub(crate) struct SubqueryLogicalPlan {
+    pub(crate) value: SharedBool,
+    pub(crate) logical: LogicalPlan,
+    pub(crate) children: Vec<SubqueryLogicalPlan>,
+}
+
+thread_local! {
+    static SUBQUERY_PLANS: RefCell<Vec<SubqueryLogicalPlan>> = const { RefCell::new(Vec::new()) };
+}
+
 /// 查询 lowering 入口（语句分派在 [`crate::plan_inner`]，SHOW/DESCRIBE 不走到这）。
-pub(crate) fn lower(query: &Query, format: &dyn TableFormat) -> Result<LogicalPlan, PlanError> {
-    let left_schema = bound_table(&query.from.name, format)?;
-    lower_query(query, left_schema, format)
+pub(crate) fn lower(
+    query: &Query,
+    format: &dyn TableFormat,
+) -> Result<BoundLogicalPlan, PlanError> {
+    clear_subquery_plans();
+    let logical = lower_query(query, format, BTreeMap::new())?;
+    Ok(BoundLogicalPlan {
+        logical,
+        subqueries: take_subquery_plans(),
+    })
+}
+
+fn clear_subquery_plans() {
+    SUBQUERY_PLANS.with_borrow_mut(|plans| plans.clear());
+}
+
+fn take_subquery_plans() -> Vec<SubqueryLogicalPlan> {
+    SUBQUERY_PLANS.with_borrow_mut(std::mem::take)
+}
+
+fn lower_subquery(query: &Query, format: &dyn TableFormat) -> Result<SharedBool, PlanError> {
+    let value = SharedBool::new(false);
+    let logical = lower_query(query, format, BTreeMap::new())?;
+    let children = take_subquery_plans();
+    let returned_value = value.clone();
+    let plan = SubqueryLogicalPlan {
+        value,
+        logical,
+        children,
+    };
+    SUBQUERY_PLANS.with_borrow_mut(|plans| plans.push(plan));
+    Ok(returned_value)
 }
 
 fn bound_table(
@@ -34,16 +82,29 @@ fn bound_table(
 
 fn lower_query(
     q: &Query,
-    left_schema: SchemaRef,
     format: &dyn TableFormat,
+    parent_ctes: BTreeMap<String, LogicalPlan>,
 ) -> Result<LogicalPlan, PlanError> {
+    let mut ctes = parent_ctes;
+    for cte in &q.with {
+        let name = cte.name.name.to_ascii_lowercase();
+        if ctes.contains_key(&name) {
+            return Err(PlanError::Bind {
+                span: cte.name.span,
+                message: format!("duplicate CTE '{}'", cte.name.name),
+            });
+        }
+        let plan = lower_query(&cte.query, format, ctes.clone())?;
+        ctes.insert(name, retag_source(plan, &cte.name.name));
+    }
+    let (source, left_schema) = bound_source(&q.from, format, &ctes)?;
     let mut current_schema = Arc::new(arrow::datatypes::Schema::new(tagged_fields(
         &left_schema,
         &source_label(&q.from),
     )));
-    let mut current = scan_plan(&q.from.name, left_schema, &source_label(&q.from));
+    let mut current = source;
     for join_ast in &q.joins {
-        let right_schema = bound_table(&join_ast.right.name, format)?;
+        let (right_plan, right_schema) = bound_source(&join_ast.right, format, &ctes)?;
         let mut fields = current_schema
             .fields()
             .iter()
@@ -51,7 +112,7 @@ fn lower_query(
             .collect::<Vec<_>>();
         fields.extend(tagged_fields(&right_schema, &source_label(&join_ast.right)));
         let schema = Arc::new(arrow::datatypes::Schema::new(fields));
-        let on = bind_expr(&join_ast.on, &schema)?;
+        let on = bind_expr(&join_ast.on, &schema, format)?;
         let span = join_ast.span();
         let (probe_keys, build_keys, residual) =
             extract_hash_join(on, current_schema.fields().len(), span, join_ast.kind)?;
@@ -63,20 +124,16 @@ fn lower_query(
             schema: schema.clone(),
             span,
             left: Arc::new(current),
-            right: Arc::new(scan_plan(
-                &join_ast.right.name,
-                right_schema,
-                &source_label(&join_ast.right),
-            )),
+            right: Arc::new(right_plan),
         };
         current_schema = schema;
     }
-    let base = apply_where(&current, q)?;
+    let base = apply_where(&current, q, format)?;
 
     // 聚合模式：SELECT 里出现聚合，或有 GROUP BY
     let agg_mode = !q.group_by.is_empty() || q.items.iter().any(item_has_aggregate);
     let (agg_keys, agg_calls, agg_asts) = if agg_mode {
-        collect_aggregation(q, &base.schema())?
+        collect_aggregation(q, &base.schema(), format)?
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
@@ -99,6 +156,29 @@ fn lower_query(
         }
     } else {
         base
+    };
+    let input = if let Some(having) = &q.having {
+        if !agg_mode {
+            return Err(PlanError::Bind {
+                span: having.span(),
+                message: "HAVING requires GROUP BY or aggregate functions".into(),
+            });
+        }
+        let predicate = bind_in_agg_context(
+            having,
+            &agg_keys,
+            &agg_calls,
+            &agg_asts,
+            &q.group_by,
+            format,
+        )?
+        .expr;
+        LogicalPlan::Filter {
+            predicate,
+            input: Arc::new(input),
+        }
+    } else {
+        input
     };
 
     // 投影
@@ -127,9 +207,10 @@ fn lower_query(
                         &agg_calls,
                         &agg_asts,
                         &q.group_by,
+                        format,
                     )?);
                 } else {
-                    let bound = bind_expr(ast, &input.schema())?;
+                    let bound = bind_expr(ast, &input.schema(), format)?;
                     let name = output_name(ast, &bound);
                     exprs.push(NamedExpr { expr: bound, name });
                 }
@@ -173,7 +254,7 @@ fn lower_query(
         let out_schema = distinct.schema();
         let mut keys = Vec::new();
         for key in &q.order_by {
-            let bound = bind_post_projection(&key.expr, &out_schema)?;
+            let bound = bind_post_projection(&key.expr, &out_schema, format)?;
             keys.push(crate::logical::SortKey {
                 expr: bound,
                 direction: key.direction,
@@ -200,6 +281,53 @@ fn lower_query(
     })
 }
 
+type Ctes = BTreeMap<String, LogicalPlan>;
+
+fn bound_source(
+    table: &pylon_sql::TableRef,
+    format: &dyn TableFormat,
+    ctes: &Ctes,
+) -> Result<(LogicalPlan, SchemaRef), PlanError> {
+    if let Some(query) = &table.subquery {
+        let plan = lower_query(query, format, BTreeMap::new())?;
+        let plan = retag_source(plan, &source_label(table));
+        let schema = plan.schema();
+        return Ok((plan, schema));
+    }
+    if let Some(plan) = ctes.get(&table.name.name.to_ascii_lowercase()) {
+        let plan = retag_source(plan.clone(), &table.name.name);
+        let schema = plan.schema();
+        return Ok((plan, schema));
+    }
+    let schema = bound_table(&table.name, format)?;
+    Ok((
+        scan_plan(&table.name, schema.clone(), &table.name.name),
+        schema,
+    ))
+}
+
+fn retag_source(plan: LogicalPlan, source: &str) -> LogicalPlan {
+    let input_schema = plan.schema();
+    let exprs = input_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| NamedExpr {
+            expr: Expr::column(index, field.name(), field.data_type().clone()),
+            name: field.name().clone(),
+        })
+        .collect::<Vec<_>>();
+    let schema = Arc::new(arrow::datatypes::Schema::new(tagged_fields(
+        &input_schema,
+        source,
+    )));
+    LogicalPlan::Project {
+        exprs,
+        schema,
+        input: Arc::new(plan),
+    }
+}
+
 fn scan_plan(table: &Ident, table_schema: SchemaRef, source: &str) -> LogicalPlan {
     let fields = tagged_fields(&table_schema, source);
     LogicalPlan::Scan {
@@ -224,7 +352,11 @@ fn tagged_fields(schema: &SchemaRef, source: &str) -> Vec<arrow::datatypes::Fiel
         .collect()
 }
 
-fn apply_where(input: &LogicalPlan, q: &Query) -> Result<LogicalPlan, PlanError> {
+fn apply_where(
+    input: &LogicalPlan,
+    q: &Query,
+    format: &dyn TableFormat,
+) -> Result<LogicalPlan, PlanError> {
     let Some(ast) = &q.selection else {
         return Ok(input.clone());
     };
@@ -234,7 +366,7 @@ fn apply_where(input: &LogicalPlan, q: &Query) -> Result<LogicalPlan, PlanError>
             message: "aggregate functions are not allowed in WHERE".into(),
         });
     }
-    let predicate = bind_expr(ast, &input.schema())?;
+    let predicate = bind_expr(ast, &input.schema(), format)?;
     Ok(LogicalPlan::Filter {
         predicate,
         input: Arc::new(input.clone()),
@@ -244,6 +376,12 @@ fn apply_where(input: &LogicalPlan, q: &Query) -> Result<LogicalPlan, PlanError>
 const SOURCE_METADATA_KEY: &str = "pylon_source";
 
 fn source_label(table: &pylon_sql::TableRef) -> String {
+    if table.subquery.is_some() {
+        return table
+            .alias
+            .as_ref()
+            .map_or("__derived__".to_string(), |alias| alias.name.clone());
+    }
     table
         .alias
         .as_ref()
@@ -422,6 +560,31 @@ fn remap_right_columns(expr: Expr, left_width: usize) -> Expr {
             data_type,
         },
         Expr::Column { .. } => expr,
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+            pattern: Box::new(remap_right_columns(*pattern, left_width)),
+            negated,
+        },
+        Expr::Case {
+            when_thens,
+            else_expr,
+        } => Expr::Case {
+            when_thens: when_thens
+                .into_iter()
+                .map(|(c, r)| {
+                    (
+                        remap_right_columns(c, left_width),
+                        remap_right_columns(r, left_width),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr.map(|e| Box::new(remap_right_columns(*e, left_width))),
+        },
+        Expr::Subquery { value } => Expr::Subquery { value },
     }
 }
 
@@ -429,16 +592,25 @@ fn remap_right_columns(expr: Expr, left_width: usize) -> Expr {
 
 /// 把 AST 表达式绑定到 `schema`：列名解析、字面量定型、类型裁决（错误带 Span）。
 /// 聚合调用仅在投影后上下文有意义，这里按输出列名解析（见 [`bind_post_projection`]）。
-fn bind_expr(ast: &Ast, schema: &SchemaRef) -> Result<Expr, PlanError> {
-    bind_expr_with(ast, schema, false)
+fn bind_expr(ast: &Ast, schema: &SchemaRef, format: &dyn TableFormat) -> Result<Expr, PlanError> {
+    bind_expr_with(ast, schema, false, format)
 }
 
 /// 投影后绑定：ORDER BY 等场景，聚合调用按其输出列名（如 `sum(b)`）解析。
-fn bind_post_projection(ast: &Ast, schema: &SchemaRef) -> Result<Expr, PlanError> {
-    bind_expr_with(ast, schema, true)
+fn bind_post_projection(
+    ast: &Ast,
+    schema: &SchemaRef,
+    format: &dyn TableFormat,
+) -> Result<Expr, PlanError> {
+    bind_expr_with(ast, schema, true, format)
 }
 
-fn bind_expr_with(ast: &Ast, schema: &SchemaRef, post_projection: bool) -> Result<Expr, PlanError> {
+fn bind_expr_with(
+    ast: &Ast,
+    schema: &SchemaRef,
+    post_projection: bool,
+    format: &dyn TableFormat,
+) -> Result<Expr, PlanError> {
     use pylon_expr::BinaryOp as BO;
     match ast {
         Ast::Column(ident) => {
@@ -488,7 +660,7 @@ fn bind_expr_with(ast: &Ast, schema: &SchemaRef, post_projection: bool) -> Resul
             }
         }
         Ast::Unary { op, expr, span } => {
-            let inner = bind_expr_with(expr, schema, post_projection)?;
+            let inner = bind_expr_with(expr, schema, post_projection, format)?;
             match op {
                 UnaryOp::Not => Expr::logical_not(inner).map_err(|m| PlanError::Bind {
                     span: *span,
@@ -507,8 +679,8 @@ fn bind_expr_with(ast: &Ast, schema: &SchemaRef, post_projection: bool) -> Resul
             right,
             span,
         } => {
-            let l = bind_expr_with(left, schema, post_projection)?;
-            let r = bind_expr_with(right, schema, post_projection)?;
+            let l = bind_expr_with(left, schema, post_projection, format)?;
+            let r = bind_expr_with(right, schema, post_projection, format)?;
             let op = match op {
                 pylon_sql::BinaryOp::Add => BO::Add,
                 pylon_sql::BinaryOp::Sub => BO::Sub,
@@ -529,7 +701,7 @@ fn bind_expr_with(ast: &Ast, schema: &SchemaRef, post_projection: bool) -> Resul
             })
         }
         Ast::IsNull { expr, negated, .. } => Ok(Expr::is_null(
-            bind_expr_with(expr, schema, post_projection)?,
+            bind_expr_with(expr, schema, post_projection, format)?,
             *negated,
         )),
         // BETWEEN 脱糖：x BETWEEN lo AND hi ≡ x >= lo AND x <= hi（三值逻辑等价）
@@ -542,13 +714,61 @@ fn bind_expr_with(ast: &Ast, schema: &SchemaRef, post_projection: bool) -> Resul
         } => desugar_between(
             *negated,
             *span,
-            || bind_expr_with(expr, schema, post_projection),
-            || bind_expr_with(low, schema, post_projection),
-            || bind_expr_with(high, schema, post_projection),
+            || bind_expr_with(expr, schema, post_projection, format),
+            || bind_expr_with(low, schema, post_projection, format),
+            || bind_expr_with(high, schema, post_projection, format),
         ),
+        Ast::InList {
+            expr,
+            values,
+            negated,
+            span,
+        } => desugar_in_list(
+            || bind_expr_with(expr, schema, post_projection, format),
+            || {
+                values
+                    .iter()
+                    .map(|v| bind_expr_with(v, schema, post_projection, format))
+                    .collect()
+            },
+            *negated,
+            *span,
+        ),
+        Ast::Like {
+            expr,
+            pattern,
+            negated,
+            span,
+        } => {
+            let inner = bind_expr_with(expr, schema, post_projection, format)?;
+            let pat = bind_expr_with(pattern, schema, post_projection, format)?;
+            bind_like(inner, pat, *negated, *span)
+        }
+        Ast::Case {
+            operand,
+            when_thens,
+            else_expr,
+            span,
+        } => {
+            let op = operand
+                .as_ref()
+                .map(|o| bind_expr_with(o, schema, post_projection, format))
+                .transpose()?;
+            let mut arms = Vec::with_capacity(when_thens.len());
+            for (when, then) in when_thens {
+                let c = bind_expr_with(when, schema, post_projection, format)?;
+                let r = bind_expr_with(then, schema, post_projection, format)?;
+                arms.push((c, r));
+            }
+            let else_b = else_expr
+                .as_ref()
+                .map(|e| bind_expr_with(e, schema, post_projection, format))
+                .transpose()?;
+            bind_case(op, arms, else_b, *span)
+        }
         Ast::Aggregate { .. } | Ast::CountStar(_) => {
             if post_projection {
-                let name = ast_display_for_projection(ast, schema)?;
+                let name = ast_display_for_projection(ast, schema, format)?;
                 let ident = Ident {
                     name: name.clone(),
                     span: ast.span(),
@@ -566,15 +786,156 @@ fn bind_expr_with(ast: &Ast, schema: &SchemaRef, post_projection: bool) -> Resul
                 })
             }
         }
+        Ast::Exists {
+            query,
+            negated,
+            span,
+        } => {
+            let value = lower_subquery(query, format)?;
+            let exists = Expr::Subquery { value };
+            if *negated {
+                Expr::logical_not(exists).map_err(|message| PlanError::Bind {
+                    span: *span,
+                    message,
+                })
+            } else {
+                Ok(exists)
+            }
+        }
+    }
+}
+
+/// IN 脱糖为 OR 链：`x IN (a, b) ≡ x = a OR x = b`。
+/// `NOT IN` 加 Not 包装；NULL 语义依赖三值逻辑 AND/OR。
+fn desugar_in_list(
+    bind_expr: impl FnOnce() -> Result<Expr, PlanError>,
+    bind_values: impl FnOnce() -> Result<Vec<Expr>, PlanError>,
+    negated: bool,
+    span: Span,
+) -> Result<Expr, PlanError> {
+    let inner = bind_expr()?;
+    let values = bind_values()?;
+    if values.is_empty() {
+        return Ok(Expr::literal(Scalar::Boolean(false)));
+    }
+    let mut chain: Option<Expr> = None;
+    for value in values {
+        let cmp = Expr::binary(pylon_expr::BinaryOp::Eq, inner.clone(), value)
+            .map_err(|m| PlanError::Bind { span, message: m })?;
+        chain = Some(match chain {
+            None => cmp,
+            Some(prev) => Expr::binary(pylon_expr::BinaryOp::Or, prev, cmp)
+                .map_err(|m| PlanError::Bind { span, message: m })?,
+        });
+    }
+    let chain = chain.unwrap_or_else(|| Expr::literal(Scalar::Boolean(false)));
+    if negated {
+        Expr::logical_not(chain).map_err(|m| PlanError::Bind { span, message: m })
+    } else {
+        Ok(chain)
+    }
+}
+
+fn bind_like(inner: Expr, pattern: Expr, negated: bool, span: Span) -> Result<Expr, PlanError> {
+    if pattern.data_type() != DataType::Utf8 {
+        return Err(PlanError::Bind {
+            span,
+            message: format!("LIKE pattern must be VARCHAR, got {}", pattern.data_type()),
+        });
+    }
+    if inner.data_type() != DataType::Utf8 {
+        return Err(PlanError::Bind {
+            span,
+            message: format!("LIKE expects VARCHAR operand, got {}", inner.data_type()),
+        });
+    }
+    Ok(Expr::Like {
+        expr: Box::new(inner),
+        pattern: Box::new(pattern),
+        negated,
+    })
+}
+
+fn bind_case(
+    operand: Option<Expr>,
+    when_thens: Vec<(Expr, Expr)>,
+    else_expr: Option<Expr>,
+    span: Span,
+) -> Result<Expr, PlanError> {
+    // Simple CASE: CASE op WHEN v THEN r ≡ CASE WHEN op = v THEN r
+    let mut arms = when_thens;
+    if let Some(op) = operand {
+        arms = arms
+            .into_iter()
+            .map(|(when, then)| {
+                let cond = Expr::binary(pylon_expr::BinaryOp::Eq, op.clone(), when)
+                    .unwrap_or_else(|_| unreachable!("EQ of two exprs is valid"));
+                (cond, then)
+            })
+            .collect();
+    }
+    let mut unified_type: Option<DataType> = None;
+    for (_, result) in &arms {
+        let result_type = result.data_type();
+        unified_type = Some(match unified_type {
+            None => result_type,
+            Some(previous) => {
+                pylon_expr::comparison_common_type(&previous, &result_type)
+                    .map_err(|message| PlanError::Bind { span, message })?
+                    .result
+            }
+        });
+    }
+    let result_type = unified_type.unwrap_or(DataType::Null);
+    let else_b = match else_expr {
+        Some(expr) => {
+            let expr_type = expr.data_type();
+            let common = if result_type == DataType::Null {
+                expr_type
+            } else {
+                pylon_expr::comparison_common_type(&result_type, &expr_type)
+                    .map_err(|message| PlanError::Bind { span, message })?
+                    .result
+            };
+            Some(cast_if_needed(expr, &common))
+        }
+        None => None,
+    };
+    let result_type = else_b
+        .as_ref()
+        .map(|expr| expr.data_type())
+        .unwrap_or(result_type);
+    let arms = arms
+        .into_iter()
+        .map(|(condition, result)| (condition, cast_if_needed(result, &result_type)))
+        .collect();
+    Ok(Expr::Case {
+        when_thens: arms,
+        else_expr: else_b.map(Box::new),
+    })
+}
+
+fn cast_if_needed(expr: Expr, target: &DataType) -> Expr {
+    if expr.data_type() == *target {
+        expr
+    } else {
+        Expr::Cast {
+            expr: Box::new(expr),
+            to: target.clone(),
+        }
     }
 }
 
 /// 聚合调用的输出列名（与 [`collect_aggregation`] 的命名一致）。
-fn ast_display_for_projection(ast: &Ast, schema: &SchemaRef) -> Result<String, PlanError> {
+fn ast_display_for_projection(
+    ast: &Ast,
+    schema: &SchemaRef,
+    format: &dyn TableFormat,
+) -> Result<String, PlanError> {
     match ast {
         Ast::CountStar(_) => Ok("count(*)".into()),
         Ast::Aggregate { func, arg, .. } => {
-            let bound = bind_expr_with(arg, schema, true)?;
+            let bound = bind_expr_with(arg, schema, true, format)?;
             Ok(format!("{}({bound})", func_name(*func)))
         }
         other => Err(PlanError::Internal(format!(
@@ -601,7 +962,11 @@ fn func_name(func: AggFunc) -> &'static str {
 type Aggregation = (Vec<NamedExpr>, Vec<AggExpr>, Vec<Ast>);
 
 /// 返回 (分组键, 聚合调用, 对应的 AST 节点)。
-fn collect_aggregation(q: &Query, input_schema: &SchemaRef) -> Result<Aggregation, PlanError> {
+fn collect_aggregation(
+    q: &Query,
+    input_schema: &SchemaRef,
+    format: &dyn TableFormat,
+) -> Result<Aggregation, PlanError> {
     let mut keys = Vec::new();
     for ast in &q.group_by {
         if let Some(span) = first_aggregate_span(ast) {
@@ -610,7 +975,7 @@ fn collect_aggregation(q: &Query, input_schema: &SchemaRef) -> Result<Aggregatio
                 message: "aggregate functions are not allowed in GROUP BY".into(),
             });
         }
-        let bound = bind_expr(ast, input_schema)?;
+        let bound = bind_expr(ast, input_schema, format)?;
         let name = output_name(ast, &bound);
         keys.push(NamedExpr { expr: bound, name });
     }
@@ -622,7 +987,7 @@ fn collect_aggregation(q: &Query, input_schema: &SchemaRef) -> Result<Aggregatio
             SelectItem::Expr(ast) => ast,
             SelectItem::Wildcard(_) => continue, // agg+wildcard 的错误在投影阶段报
         };
-        collect_agg_calls(ast, input_schema, &mut aggs, &mut asts)?;
+        collect_agg_calls(ast, input_schema, &mut aggs, &mut asts, format)?;
     }
     Ok((keys, aggs, asts))
 }
@@ -632,6 +997,7 @@ fn collect_agg_calls(
     schema: &SchemaRef,
     aggs: &mut Vec<AggExpr>,
     asts: &mut Vec<Ast>,
+    format: &dyn TableFormat,
 ) -> Result<(), PlanError> {
     match ast {
         Ast::CountStar(_) => {
@@ -649,7 +1015,7 @@ fn collect_agg_calls(
             }
         }
         Ast::Aggregate { func, arg, span } => {
-            let bound = bind_expr(arg, schema)?;
+            let bound = bind_expr(arg, schema, format)?;
             let name = format!("{}({bound})", func_name(*func));
             if !aggs.iter().any(|a| a.name == name) {
                 let data_type =
@@ -666,18 +1032,45 @@ fn collect_agg_calls(
                 asts.push(ast.clone());
             }
         }
-        Ast::Unary { expr, .. } => collect_agg_calls(expr, schema, aggs, asts)?,
+        Ast::Unary { expr, .. } => collect_agg_calls(expr, schema, aggs, asts, format)?,
         Ast::Binary { left, right, .. } => {
-            collect_agg_calls(left, schema, aggs, asts)?;
-            collect_agg_calls(right, schema, aggs, asts)?;
+            collect_agg_calls(left, schema, aggs, asts, format)?;
+            collect_agg_calls(right, schema, aggs, asts, format)?;
         }
-        Ast::IsNull { expr, .. } => collect_agg_calls(expr, schema, aggs, asts)?,
+        Ast::IsNull { expr, .. } => collect_agg_calls(expr, schema, aggs, asts, format)?,
         Ast::Between {
             expr, low, high, ..
         } => {
-            collect_agg_calls(expr, schema, aggs, asts)?;
-            collect_agg_calls(low, schema, aggs, asts)?;
-            collect_agg_calls(high, schema, aggs, asts)?;
+            collect_agg_calls(expr, schema, aggs, asts, format)?;
+            collect_agg_calls(low, schema, aggs, asts, format)?;
+            collect_agg_calls(high, schema, aggs, asts, format)?;
+        }
+        Ast::InList { expr, values, .. } => {
+            collect_agg_calls(expr, schema, aggs, asts, format)?;
+            for value in values {
+                collect_agg_calls(value, schema, aggs, asts, format)?;
+            }
+        }
+        Ast::Like { expr, pattern, .. } => {
+            collect_agg_calls(expr, schema, aggs, asts, format)?;
+            collect_agg_calls(pattern, schema, aggs, asts, format)?;
+        }
+        Ast::Case {
+            operand,
+            when_thens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                collect_agg_calls(operand, schema, aggs, asts, format)?;
+            }
+            for (when, then) in when_thens {
+                collect_agg_calls(when, schema, aggs, asts, format)?;
+                collect_agg_calls(then, schema, aggs, asts, format)?;
+            }
+            if let Some(else_expr) = else_expr {
+                collect_agg_calls(else_expr, schema, aggs, asts, format)?;
+            }
         }
         _ => {}
     }
@@ -692,8 +1085,9 @@ fn bind_in_agg_context(
     aggs: &[AggExpr],
     agg_asts: &[Ast],
     key_asts: &[Ast],
+    format: &dyn TableFormat,
 ) -> Result<NamedExpr, PlanError> {
-    let bound = bind_agg_subtree(ast, keys, aggs, agg_asts, key_asts)?;
+    let bound = bind_agg_subtree(ast, keys, aggs, agg_asts, key_asts, format)?;
     let name = output_name(ast, &bound);
     Ok(NamedExpr { expr: bound, name })
 }
@@ -704,6 +1098,7 @@ fn bind_agg_subtree(
     aggs: &[AggExpr],
     agg_asts: &[Ast],
     key_asts: &[Ast],
+    format: &dyn TableFormat,
 ) -> Result<Expr, PlanError> {
     // 结构上等于某个分组键 → 键输出列
     if let Some(i) = key_asts.iter().position(|k| ast_same(k, ast)) {
@@ -737,7 +1132,7 @@ fn bind_agg_subtree(
                 qualifier.name, name.name
             ),
         }),
-        other => bind_aggregates_only(other, keys, aggs, agg_asts, key_asts),
+        other => bind_aggregates_only(other, keys, aggs, agg_asts, key_asts, format),
     }
 }
 
@@ -747,10 +1142,11 @@ fn bind_aggregates_only(
     aggs: &[AggExpr],
     agg_asts: &[Ast],
     key_asts: &[Ast],
+    format: &dyn TableFormat,
 ) -> Result<Expr, PlanError> {
     match ast {
         Ast::Unary { op, expr, span } => {
-            let inner = bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts)?;
+            let inner = bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format)?;
             match op {
                 UnaryOp::Not => Expr::logical_not(inner).map_err(|m| PlanError::Bind {
                     span: *span,
@@ -769,8 +1165,8 @@ fn bind_aggregates_only(
             right,
             span,
         } => {
-            let l = bind_agg_subtree(left, keys, aggs, agg_asts, key_asts)?;
-            let r = bind_agg_subtree(right, keys, aggs, agg_asts, key_asts)?;
+            let l = bind_agg_subtree(left, keys, aggs, agg_asts, key_asts, format)?;
+            let r = bind_agg_subtree(right, keys, aggs, agg_asts, key_asts, format)?;
             let op = map_op(*op);
             Expr::binary(op, l, r).map_err(|m| PlanError::Bind {
                 span: *span,
@@ -778,7 +1174,7 @@ fn bind_aggregates_only(
             })
         }
         Ast::IsNull { expr, negated, .. } => Ok(Expr::is_null(
-            bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts)?,
+            bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format)?,
             *negated,
         )),
         Ast::Between {
@@ -790,12 +1186,62 @@ fn bind_aggregates_only(
         } => desugar_between(
             *negated,
             *span,
-            || bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts),
-            || bind_agg_subtree(low, keys, aggs, agg_asts, key_asts),
-            || bind_agg_subtree(high, keys, aggs, agg_asts, key_asts),
+            || bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format),
+            || bind_agg_subtree(low, keys, aggs, agg_asts, key_asts, format),
+            || bind_agg_subtree(high, keys, aggs, agg_asts, key_asts, format),
         ),
+        Ast::InList {
+            expr,
+            values,
+            negated,
+            span,
+        } => desugar_in_list(
+            || bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format),
+            || {
+                values
+                    .iter()
+                    .map(|value| bind_agg_subtree(value, keys, aggs, agg_asts, key_asts, format))
+                    .collect()
+            },
+            *negated,
+            *span,
+        ),
+        Ast::Like {
+            expr,
+            pattern,
+            negated,
+            span,
+        } => bind_like(
+            bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format)?,
+            bind_agg_subtree(pattern, keys, aggs, agg_asts, key_asts, format)?,
+            *negated,
+            *span,
+        ),
+        Ast::Case {
+            operand,
+            when_thens,
+            else_expr,
+            span,
+        } => {
+            let operand = operand
+                .as_ref()
+                .map(|operand| bind_agg_subtree(operand, keys, aggs, agg_asts, key_asts, format))
+                .transpose()?;
+            let mut arms = Vec::with_capacity(when_thens.len());
+            for (when, then) in when_thens {
+                arms.push((
+                    bind_agg_subtree(when, keys, aggs, agg_asts, key_asts, format)?,
+                    bind_agg_subtree(then, keys, aggs, agg_asts, key_asts, format)?,
+                ));
+            }
+            let else_expr = else_expr
+                .as_ref()
+                .map(|expr| bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format))
+                .transpose()?;
+            bind_case(operand, arms, else_expr, *span)
+        }
         Ast::Column { .. } => unreachable!("由上层 bind_agg_subtree 处理"),
-        other => bind_expr(other, &Arc::new(Schema::empty())),
+        other => bind_expr(other, &Arc::new(Schema::empty()), format),
     }
 }
 

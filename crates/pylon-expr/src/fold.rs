@@ -65,13 +65,34 @@ pub fn fold(expr: &Expr) -> Expr {
                 },
             }
         }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(fold(expr)),
+            pattern: Box::new(fold(pattern)),
+            negated: *negated,
+        },
+        Expr::Case {
+            when_thens,
+            else_expr,
+        } => Expr::Case {
+            when_thens: when_thens.iter().map(|(c, r)| (fold(c), fold(r))).collect(),
+            else_expr: else_expr.as_ref().map(|e| Box::new(fold(e))),
+        },
+        Expr::Subquery { value } => Expr::Subquery {
+            value: value.clone(),
+        },
     };
     literalize(folded)
 }
 
 /// 若 `expr` 不引用任何列且非字面量，则求值替换为字面量；失败原样返回。
 fn literalize(expr: Expr) -> Expr {
-    if matches!(expr, Expr::Literal { .. }) || !expr.column_refs().is_empty() {
+    if matches!(expr, Expr::Literal { .. } | Expr::Subquery { .. })
+        || !expr.column_refs().is_empty()
+    {
         return expr;
     }
     let schema = Arc::new(Schema::empty());

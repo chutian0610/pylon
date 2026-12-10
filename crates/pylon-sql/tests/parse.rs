@@ -555,7 +555,7 @@ fn error_trailing_input_lists_remaining_clauses() {
     let e = err("SELECT a FROM t WHERE a = 1 x");
     assert_eq!(
         e.message,
-        "expected GROUP BY, ORDER BY, LIMIT, or end of input, found 'x'"
+        "expected GROUP BY, HAVING, ORDER BY, LIMIT, or end of input, found 'x'"
     );
 }
 
@@ -690,4 +690,133 @@ fn error_group_by_requires_by() {
 fn reserved_keyword_cannot_be_a_column() {
     let e = err("SELECT from FROM t");
     assert_eq!(e.message, "expected an expression or '*', found 'from'");
+}
+
+#[test]
+fn parses_case_when_else_end() {
+    let sql = "SELECT CASE WHEN a = 1 THEN 'one' WHEN a = 2 THEN 'two' ELSE 'other' END FROM t";
+    let q = query(sql);
+    let e = match &q.items[0] {
+        SelectItem::Expr(e) => e,
+        _ => panic!("expected expression"),
+    };
+    match e {
+        pylon_sql::Expr::Case {
+            operand,
+            when_thens,
+            else_expr,
+            ..
+        } => {
+            assert!(operand.is_none());
+            assert_eq!(when_thens.len(), 2);
+            assert!(else_expr.is_some());
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_simple_case() {
+    let sql = "SELECT CASE a WHEN 1 THEN 'one' END FROM t";
+    let q = query(sql);
+    let e = match &q.items[0] {
+        SelectItem::Expr(e) => e,
+        _ => panic!("expected expression"),
+    };
+    match e {
+        pylon_sql::Expr::Case { operand, .. } => {
+            assert!(operand.is_some());
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_like_and_not_like() {
+    let sql = "SELECT a FROM t WHERE b LIKE 'x%' AND c NOT LIKE 'y%'";
+    let q = query(sql);
+    match &q.selection {
+        Some(pylon_sql::Expr::Binary { left, right, .. }) => {
+            match left.as_ref() {
+                pylon_sql::Expr::Like { negated, .. } => assert!(!negated),
+                other => panic!("expected Like, got {other:?}"),
+            }
+            match right.as_ref() {
+                pylon_sql::Expr::Like { negated, .. } => assert!(*negated),
+                other => panic!("expected Like, got {other:?}"),
+            }
+        }
+        other => panic!("expected AND binary, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_in_list_and_not_in_list() {
+    let sql = "SELECT a FROM t WHERE b IN ('x', 'y') AND c NOT IN (1, 2, 3)";
+    let q = query(sql);
+    match &q.selection {
+        Some(pylon_sql::Expr::Binary { left, right, .. }) => {
+            match left.as_ref() {
+                pylon_sql::Expr::InList { negated, .. } => assert!(!negated),
+                other => panic!("expected InList, got {other:?}"),
+            }
+            match right.as_ref() {
+                pylon_sql::Expr::InList { negated, .. } => assert!(*negated),
+                other => panic!("expected InList, got {other:?}"),
+            }
+        }
+        other => panic!("expected AND binary, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_having_after_group_by() {
+    let sql = "SELECT b, COUNT(*) FROM t GROUP BY b HAVING COUNT(*) > 1";
+    let q = query(sql);
+    let having = q.having.expect("HAVING should parse");
+    assert!(matches!(having, pylon_sql::Expr::Binary { .. }));
+}
+
+#[test]
+fn parses_with_cte() {
+    let sql = "WITH x AS (SELECT a FROM t) SELECT a FROM x";
+    let stmt = pylon_sql::parse(sql).unwrap();
+    let q = match stmt {
+        pylon_sql::Statement::Query(q) => *q,
+        _ => panic!("expected query"),
+    };
+    assert_eq!(q.with.len(), 1);
+    assert_eq!(q.with[0].name.name, "x");
+}
+
+#[test]
+fn parses_exists_and_not_exists() {
+    let sql = "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) AND NOT EXISTS (SELECT 1 FROM v)";
+    let q = query(sql);
+    match &q.selection {
+        Some(pylon_sql::Expr::Binary { left, right, .. }) => {
+            match left.as_ref() {
+                pylon_sql::Expr::Exists { negated, .. } => assert!(!negated),
+                other => panic!("expected Exists, got {other:?}"),
+            }
+            match right.as_ref() {
+                pylon_sql::Expr::Exists { negated, .. } => assert!(*negated),
+                other => panic!("expected Exists, got {other:?}"),
+            }
+        }
+        other => panic!("expected AND binary, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_from_subquery_with_alias() {
+    let sql = "SELECT a FROM (SELECT a, b FROM t WHERE b IS NOT NULL) derived WHERE a > 1";
+    let q = query(sql);
+    let source = q.from.subquery.expect("derived query should parse");
+    assert_eq!(source.items.len(), 2);
+    assert!(source.selection.is_some());
+    assert_eq!(
+        q.from.alias.as_ref().map(|alias| alias.name.clone()),
+        Some("derived".into())
+    );
 }
