@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 tonic = { workspace = true }
 bytes = "1"
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+async-channel = { workspace = true }
 
 [dev-dependencies]
 parquet = { workspace = true }
