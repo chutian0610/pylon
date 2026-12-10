@@ -2,6 +2,15 @@
 set -euo pipefail
 
 SCALE_FACTOR="${PYLON_TPCH_SCALE_FACTOR:-1}"
+KEEP_ENVIRONMENT="${PYLON_TPCH_KEEP_ENV:-0}"
+
+cleanup() {
+  if [[ "$KEEP_ENVIRONMENT" != "1" ]]; then
+    docker-compose down -v
+  fi
+}
+trap cleanup EXIT
+
 ./scripts/check_env.sh
 if [[ -f .env ]]; then
   set -a
@@ -21,5 +30,6 @@ export PYLON_MINIO_URL="${PYLON_MINIO_URL:-http://minio:9000}"
 docker-compose down -v
 docker-compose up -d --wait
 . ./scripts/bootstrap_tpch_env.sh
+./scripts/cargo.sh build -p pylon
 .venv/bin/python scripts/generate_tpch.py --scale-factor "$SCALE_FACTOR"
 .venv/bin/python scripts/duckdb_oracle.py

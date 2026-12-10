@@ -114,13 +114,32 @@ PYLON_ICEBERG_WAREHOUSE=<warehouse> \
   ./target/debug/pylon "SHOW TABLES"
 ```
 
-### TPC-H SF1 验收（Issue #8）
+### TPC-H SF1 验收（Issue #31）
 
 `.env` 中配置 `PYLON_MINIO_PASSWORD` 后，一键重建 Lakekeeper + MinIO + Postgres、
-写入确定性 SF1 形态数据，并执行 Q1/Q6 DuckDB 对拍：
+写入确定性 SF1 形态的 8 张表，执行 Q1–Q22 DuckDB oracle，并按查询编号输出
+`pylon-supported`、`pylon-partial` 或 `pylon-unsupported` 能力分类：
 
 ```bash
 bash scripts/run_tpch_acceptance.sh
+```
+
+脚本默认在结束后执行 `docker-compose down -v`。如需保留环境继续手工查询：
+
+```bash
+PYLON_TPCH_KEEP_ENV=1 bash scripts/run_tpch_acceptance.sh
+```
+
+只查看查询编号和能力边界：
+
+```bash
+.venv/bin/python scripts/duckdb_oracle.py --list
+```
+
+单独执行 oracle 查询：
+
+```bash
+.venv/bin/python scripts/duckdb_oracle.py --query 6 --oracle-only
 ```
 
 脚本要求 `.venv/bin/python` 可用。如需指定宿主机可达的 MinIO endpoint：
@@ -141,8 +160,8 @@ PYLON_TPCH_SCALE_FACTOR=1 PYLON_BENCHMARK_RUNS=5 bash scripts/run_m1_acceptance.
 ```
 
 脚本会重建 Lakekeeper + MinIO + Postgres，bootstrap warehouse `pylon`，用 PyIceberg
-写入确定性 SF1 形态的 `lineitem` 与 `part`，再通过 DuckDB 读同一批 Parquet 执行
-Q1/Q6 对拍。运行前需要本仓库根目录存在 `.venv`（含 `pyiceberg`、`pyarrow`、
+写入确定性 SF1 形态的 8 张 TPC-H 表，再通过 DuckDB 读同一批 Parquet 执行
+查询对拍。运行前需要本仓库根目录存在 `.venv`（含 `pyiceberg`、`pyarrow`、
 `duckdb`）。如需指定宿主机可达的 MinIO endpoint：
 
 ```bash
