@@ -14,16 +14,31 @@ pub mod fold;
 #[cfg(feature = "serde")]
 pub mod serde;
 
+use arrow::array::ArrayRef;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::datatypes::DataType;
 use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
 
 pub use coerce::{arithmetic_result_type, comparison_common_type};
-pub use eval::{eval, eval_with_schema};
+pub use eval::{eval, eval_with_schema, scalar_at};
 pub use fold::fold;
+
+/// `EXTRACT` 支持的时间字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize, ::serde::Deserialize))]
+pub enum ExtractUnit {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("{0}")]
@@ -60,6 +75,64 @@ impl PartialEq for SharedBool {
 }
 
 impl Eq for SharedBool {}
+
+/// 共享非相关标量子查询结果；planner 绑定，executor 在主 pipeline 开始前物化。
+#[derive(Debug, Clone)]
+pub struct SharedScalar(Arc<Mutex<Option<Scalar>>>);
+
+impl SharedScalar {
+    pub fn new(value: Option<Scalar>) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+
+    pub fn set(&self, value: Option<Scalar>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = value;
+    }
+
+    pub fn get(&self) -> Option<Scalar> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl PartialEq for SharedScalar {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for SharedScalar {}
+
+/// 共享非相关 IN 子查询结果；executor 物化为单列 Arrow 数组。
+#[derive(Debug, Clone)]
+pub struct SharedList(Arc<Mutex<Option<ArrayRef>>>);
+
+impl PartialEq for SharedList {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SharedList {}
+
+impl SharedList {
+    pub fn new(values: Option<ArrayRef>) -> Self {
+        Self(Arc::new(Mutex::new(values)))
+    }
+
+    pub fn set(&self, values: ArrayRef) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(values);
+    }
+
+    pub fn get(&self) -> Option<ArrayRef> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
 
 /// 绑定后的二元运算符。与 AST 的区别：`Between` 已在绑定期脱糖为两次比较。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,8 +270,28 @@ pub enum Expr {
         when_thens: Vec<(Expr, Expr)>,
         else_expr: Option<Box<Expr>>,
     },
+    Extract {
+        unit: ExtractUnit,
+        expr: Box<Expr>,
+        data_type: DataType,
+    },
+    Substr {
+        expr: Box<Expr>,
+        start: Box<Expr>,
+        length: Option<Box<Expr>>,
+        data_type: DataType,
+    },
     Subquery {
         value: SharedBool,
+    },
+    ScalarSubquery {
+        value: SharedScalar,
+        data_type: DataType,
+    },
+    InSubquery {
+        expr: Box<Expr>,
+        value: SharedList,
+        negated: bool,
     },
 }
 
@@ -214,7 +307,10 @@ impl Expr {
             Expr::Case { when_thens, .. } => when_thens
                 .first()
                 .map_or(DataType::Null, |(_, r)| r.data_type()),
+            Expr::Extract { data_type, .. } | Expr::Substr { data_type, .. } => data_type.clone(),
             Expr::Subquery { .. } => DataType::Boolean,
+            Expr::ScalarSubquery { data_type, .. } => data_type.clone(),
+            Expr::InSubquery { .. } => DataType::Boolean,
         }
     }
 
@@ -371,6 +467,21 @@ fn collect_refs(expr: &Expr, out: &mut Vec<usize>) {
                 collect_refs(e, out);
             }
         }
+        Expr::Extract { expr, .. } => collect_refs(expr, out),
+        Expr::Substr {
+            expr,
+            start,
+            length,
+            ..
+        } => {
+            collect_refs(expr, out);
+            collect_refs(start, out);
+            if let Some(length) = length {
+                collect_refs(length, out);
+            }
+        }
+        Expr::ScalarSubquery { .. } => {}
+        Expr::InSubquery { expr, .. } => collect_refs(expr, out),
         Expr::Subquery { .. } => {}
     }
 }
@@ -433,7 +544,34 @@ impl fmt::Display for Expr {
                 }
                 write!(f, " END")
             }
+            Expr::Extract { unit, expr, .. } => write!(
+                f,
+                "EXTRACT({unit} FROM {expr})",
+                unit = match unit {
+                    ExtractUnit::Year => "YEAR",
+                    ExtractUnit::Month => "MONTH",
+                    ExtractUnit::Day => "DAY",
+                    ExtractUnit::Hour => "HOUR",
+                    ExtractUnit::Minute => "MINUTE",
+                    ExtractUnit::Second => "SECOND",
+                },
+            ),
+            Expr::Substr {
+                expr,
+                start,
+                length,
+                ..
+            } => match length {
+                Some(length) => write!(f, "SUBSTR({expr}, {start}, {length})"),
+                None => write!(f, "SUBSTR({expr}, {start})"),
+            },
             Expr::Subquery { .. } => write!(f, "EXISTS (subquery)"),
+            Expr::ScalarSubquery { .. } => write!(f, "(scalar subquery)"),
+            Expr::InSubquery { expr, negated, .. } => write!(
+                f,
+                "({expr} {}IN (subquery))",
+                if *negated { "NOT " } else { "" }
+            ),
         }
     }
 }

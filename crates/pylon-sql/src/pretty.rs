@@ -57,6 +57,14 @@ fn render_query_into(q: &Query, depth: usize, out: &mut String) {
         match item {
             SelectItem::Wildcard(_) => out.push_str(&format!("\n{}*", indent(depth + 1))),
             SelectItem::Expr(e) => render_expr_into(e, depth + 1, out),
+            SelectItem::Aliased { expr, alias, .. } => {
+                out.push_str(&format!(
+                    "\n{}(alias {})",
+                    indent(depth + 1),
+                    ident_text(&alias.name)
+                ));
+                render_expr_into(expr, depth + 2, out);
+            }
         }
     }
     out.push_str(&format!("\n{ind})"));
@@ -76,6 +84,9 @@ fn render_query_into(q: &Query, depth: usize, out: &mut String) {
         out.push_str(&format!("\n{}(on", indent(depth + 1)));
         render_expr_into(&join.on, depth + 2, out);
         out.push_str(&format!("\n{}))", indent(depth + 1)));
+    }
+    for table in &q.comma_joins {
+        out.push_str(&format!("\n{ind}(comma-join {})", table_ref_text(table)));
     }
     if let Some(e) = &q.selection {
         out.push_str(&format!("\n{ind}(where"));
@@ -248,6 +259,36 @@ fn render_expr_into(e: &Expr, depth: usize, out: &mut String) {
         Expr::Exists { negated, .. } => {
             let head = if *negated { "not-exists" } else { "exists" };
             out.push_str(&format!("\n{ind}({head}\n{}(subquery))", indent(depth + 1)));
+        }
+        Expr::ScalarSubquery { .. } => {
+            out.push_str(&format!("\n{ind}(scalar-subquery)"));
+        }
+        Expr::InSubquery { negated, .. } => {
+            let head = if *negated {
+                "not-in-subquery"
+            } else {
+                "in-subquery"
+            };
+            out.push_str(&format!("\n{ind}({head}\n{}(subquery))", indent(depth + 1)));
+        }
+        Expr::Extract { unit, expr, .. } => {
+            out.push_str(&format!("\n{ind}(extract {}", interval_field_str(*unit)));
+            render_expr_into(expr, depth + 1, out);
+            out.push_str(&format!("\n{ind})"));
+        }
+        Expr::Substr {
+            expr,
+            start,
+            length,
+            ..
+        } => {
+            out.push_str(&format!("\n{ind}(substr"));
+            render_expr_into(expr, depth + 1, out);
+            render_expr_into(start, depth + 1, out);
+            if let Some(length) = length {
+                render_expr_into(length, depth + 1, out);
+            }
+            out.push_str(&format!("\n{ind})"));
         }
     }
 }

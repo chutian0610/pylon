@@ -19,9 +19,11 @@ pylon "SELECT a, b FROM t LIMIT 10"   # 表 t = <data-dir>/t/*.parquet
 → stdout 表格。TableFormat 接缝已定形（schema / scan 契约，产出可并行打开的
 Morsel 流），首个实现为本地 Parquet 目录 fixture，T5 由 Iceberg adapter 取代。
 
-Parser 已覆盖 M1 全部语法面（#3）：算术/比较/逻辑运算、IS NULL、BETWEEN、
+Parser 已覆盖 M1 全部语法面（#3）与 M3 新增构造：算术/比较/逻辑运算、IS NULL、BETWEEN、
 date 与 interval 字面量及运算、WHERE、GROUP BY、聚合（参数含表达式、COUNT(*)）、
-SELECT DISTINCT、ORDER BY、LIMIT、SHOW TABLES、DESCRIBE；每个构造有 AST golden
+显式 SELECT 别名、SQL-86 comma JOIN、EXTRACT、SUBSTR/SUBSTRING、COUNT(DISTINCT)、
+非相关标量子查询与 IN/NOT IN 子查询、SELECT DISTINCT、ORDER BY、LIMIT、
+SHOW TABLES、DESCRIBE；每个构造有 AST golden
 快照（`crates/pylon-sql/tests/golden/`），非法输入返回带行列与脱字符的错误。
 Planner 已分层（#4，M1/T3）：AST lowering 为 LogicalPlan（含聚合/排序/DISTINCT 的
 完整逻辑计划），谓词下推 / 投影裁剪 / 常量折叠三条规则，再物理化为线性 Pipeline；
@@ -78,6 +80,8 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 - 数据文件只读 Parquet（无 ORC）；数据源仅 Iceberg（Hive 已评估并排除，
   见 ADR-0009）。
 - 不使用 DataFusion 运行时；UPDATE / DELETE / MERGE INTO / CTAS 不在当前范围。
+- 分布式 JOIN 支持链式 hash join 与 JOIN 后过滤/投影/聚合/HAVING/排序/LIMIT；
+  子查询物化和 DISTINCT 聚合目前仅单机执行，远程 fragment 会明确拒绝。
 
 ## 快速上手
 

@@ -84,6 +84,7 @@ pub struct AggExpr {
     pub func: AggFunc,
     /// COUNT(*) 无参数，用 `arg: None` 表示
     pub arg: Option<Expr>,
+    pub distinct: bool,
     pub name: String,
     pub data_type: DataType,
 }

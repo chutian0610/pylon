@@ -386,8 +386,43 @@ fn remap_expr(expr: &Expr, map: &std::collections::HashMap<usize, usize>) -> Exp
                 .collect(),
             else_expr: else_expr.as_ref().map(|e| Box::new(remap_expr(e, map))),
         },
+        Expr::Extract {
+            unit,
+            expr,
+            data_type,
+        } => Expr::Extract {
+            unit: *unit,
+            expr: Box::new(remap_expr(expr, map)),
+            data_type: data_type.clone(),
+        },
+        Expr::Substr {
+            expr,
+            start,
+            length,
+            data_type,
+        } => Expr::Substr {
+            expr: Box::new(remap_expr(expr, map)),
+            start: Box::new(remap_expr(start, map)),
+            length: length
+                .as_ref()
+                .map(|length| Box::new(remap_expr(length, map))),
+            data_type: data_type.clone(),
+        },
         Expr::Subquery { value } => Expr::Subquery {
             value: value.clone(),
+        },
+        Expr::ScalarSubquery { value, data_type } => Expr::ScalarSubquery {
+            value: value.clone(),
+            data_type: data_type.clone(),
+        },
+        Expr::InSubquery {
+            expr,
+            value,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(remap_expr(expr, map)),
+            value: value.clone(),
+            negated: *negated,
         },
     }
 }

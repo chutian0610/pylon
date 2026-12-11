@@ -71,6 +71,52 @@ fn reordered_and_duplicated_columns_get_project_op() {
 }
 
 #[test]
+fn select_alias_names_projection_and_supports_order_alias() {
+    let (_dir, format) = fixture();
+    let p = plan(
+        "SELECT a + 1 AS doubled FROM t ORDER BY doubled LIMIT 1",
+        &format,
+    )
+    .unwrap();
+    assert_eq!(names(&p.output_schema), ["doubled"]);
+    assert_eq!(
+        physical_text(
+            "SELECT a + 1 AS doubled FROM t ORDER BY doubled LIMIT 1",
+            &format
+        ),
+        "Pipeline scan=t [a] splits=2\n  Project [a + 1]\n  Sort [doubled ASC]\n  Limit 1\n"
+    );
+}
+
+#[test]
+fn plans_extract_substr_and_count_distinct() {
+    let (_dir, format) = fixture();
+    let p = plan(
+        "SELECT SUBSTR(b, 2, 2) AS prefix, COUNT(DISTINCT a) FROM t GROUP BY b",
+        &format,
+    )
+    .unwrap();
+    let physical = physical_text(
+        "SELECT SUBSTR(b, 2, 2) AS prefix, COUNT(DISTINCT a) FROM t GROUP BY b",
+        &format,
+    );
+    assert_eq!(names(&p.output_schema), ["prefix", "count(DISTINCT a)"]);
+    assert!(physical.contains("Aggregate"), "{physical}");
+}
+
+#[test]
+fn rejects_non_count_distinct_aggregates() {
+    let (_dir, format) = fixture();
+    let error = plan("SELECT SUM(DISTINCT a) FROM t", &format).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("only COUNT(DISTINCT ...) is supported"),
+        "{error}"
+    );
+}
+
+#[test]
 fn wildcard_selects_all_columns_without_project_op() {
     let (_dir, format) = fixture();
     let p = plan("SELECT * FROM t", &format).unwrap();
@@ -142,6 +188,32 @@ fn chained_join_plans_one_stage_per_join_edge() {
     assert_eq!(pipeline.join_stages.len(), 2);
     assert_eq!(pipeline.join_stages[0].spec.kind, JoinKind::Inner);
     assert_eq!(pipeline.join_stages[1].spec.kind, JoinKind::Left);
+    assert_eq!(pipeline.join_stages[0].build_table, "join_middle");
+    assert_eq!(pipeline.join_stages[1].build_table, "join_right");
+}
+
+#[test]
+fn comma_joins_bind_connecting_where_predicates_per_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    for table in ["join_left", "join_middle", "join_right"] {
+        write_fixture_table(
+            dir.path(),
+            table,
+            FixtureSpec {
+                files: 1,
+                rows_per_file: 1,
+            },
+        )
+        .unwrap();
+    }
+    let format = ParquetDirFormat::new(dir.path());
+    let pipeline = plan(
+        "SELECT l.a FROM join_left l, join_middle m, join_right r \
+         WHERE l.a = m.a AND m.a = r.a",
+        &format,
+    )
+    .unwrap();
+    assert_eq!(pipeline.join_stages.len(), 2);
     assert_eq!(pipeline.join_stages[0].build_table, "join_middle");
     assert_eq!(pipeline.join_stages[1].build_table, "join_right");
 }

@@ -96,6 +96,17 @@ fn join_fixture() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     )?;
     write_join_table(
         dir.path(),
+        "single_third",
+        "third_value",
+        2,
+        &[
+            &[Some(1), Some(1000)],
+            &[Some(2), Some(2000)],
+            &[Some(3), Some(3000)],
+        ],
+    )?;
+    write_join_table(
+        dir.path(),
         "compound_left",
         "left_value",
         3,
@@ -210,6 +221,13 @@ async fn distributed_hash_join_matches_one_worker_and_local() {
          FROM single_left l JOIN single_right r ON l.k = r.k",
         "SELECT r.k, l.value FROM single_left l \
          RIGHT JOIN single_right r ON l.k = r.k",
+        "SELECT l.value, r.right_value, t.third_value \
+         FROM single_left l \
+         JOIN single_right r ON l.k = r.k \
+         JOIN single_third t ON l.k = t.k",
+        "SELECT l.k, COUNT(*), SUM(l.value + r.right_value) \
+         FROM single_left l JOIN single_right r ON l.k = r.k \
+         GROUP BY l.k HAVING COUNT(*) > 1",
     ];
     let format = pylon_table::ParquetDirFormat::new(dir.path());
     for sql in cases {
@@ -237,6 +255,25 @@ async fn distributed_hash_join_matches_one_worker_and_local() {
         .unwrap();
         assert_same_result(sql, &two_workers, &repeat);
     }
+
+    let ordered_sql = "SELECT l.k, COUNT(*) AS rows \
+                       FROM single_left l JOIN single_right r ON l.k = r.k \
+                       GROUP BY l.k ORDER BY k DESC LIMIT 2";
+    let local = run_local(ordered_sql, dir.path()).await.unwrap();
+    let remote = pylon_distributed::run_distributed_query(
+        &[ENDPOINT_1.to_string(), ENDPOINT_2.to_string()],
+        ordered_sql,
+        &format,
+    )
+    .await
+    .unwrap();
+    let expected = optional_int_rows(&local);
+    let actual = optional_int_rows(&remote);
+    assert_eq!(expected, actual);
+    assert!(
+        actual.windows(2).all(|pair| pair[0][0] >= pair[1][0]),
+        "remote join result is not ordered: {actual:?}"
+    );
 
     worker_1.abort();
     worker_2.abort();

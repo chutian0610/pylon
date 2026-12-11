@@ -171,6 +171,26 @@ fn parses_chained_inner_outer_joins_and_table_aliases() {
     );
 }
 
+#[test]
+fn parses_comma_joins_and_aliases() {
+    let q = query("SELECT l.a, r.b FROM lineitem l, part r WHERE l.a = r.a");
+    assert_eq!(q.from.name, ident("lineitem", 21));
+    assert_eq!(q.from.alias, Some(ident("l", 30)));
+    assert!(q.joins.is_empty());
+    assert_eq!(
+        q.comma_joins,
+        vec![pylon_sql::TableRef {
+            name: ident("part", 33),
+            alias: Some(ident("r", 38)),
+            subquery: None,
+        }]
+    );
+    assert_eq!(
+        q.selection.as_ref().map(Expr::span),
+        Some(Span::new(46, 55))
+    );
+}
+
 // ---- 表达式：优先级与 span ----
 
 #[test]
@@ -362,20 +382,10 @@ fn count_star_and_aggregate_with_expression() {
         SelectItem::Expr(Expr::Aggregate {
             func: AggFunc::Sum,
             arg: Box::new(mul),
+            distinct: false,
             span: Span::new(17, 27),
         })
     );
-}
-
-#[test]
-fn aggregate_distinct_is_outside_m1_face() {
-    // DISTINCT 只作 SELECT DISTINCT（父 spec：以全列 GROUP BY 实现），聚合内不接受
-    let e = err("SELECT COUNT(DISTINCT a) FROM t");
-    assert_eq!(
-        e.message,
-        "expected an aggregate argument, found 'DISTINCT'"
-    );
-    assert_eq!(e.span, Span::new(13, 21));
 }
 
 #[test]
@@ -454,6 +464,63 @@ fn order_by_defaults_to_asc() {
 fn select_distinct_records_span() {
     let q = query("SELECT DISTINCT a, b FROM t");
     assert_eq!(q.distinct, Some(Span::new(7, 15)));
+}
+
+#[test]
+fn parses_explicit_select_alias() {
+    let q = query("SELECT a + 1 AS value FROM t ORDER BY value");
+    assert_eq!(
+        q.items,
+        vec![SelectItem::Aliased {
+            expr: binary(column("a", 7), BinaryOp::Add, number("1", 11), (7, 12)),
+            alias: ident("value", 16),
+            span: Span::new(7, 21),
+        }]
+    );
+    assert_eq!(q.order_by.len(), 1);
+    assert_eq!(q.order_by[0].expr, column("value", 38));
+}
+
+#[test]
+fn parses_extract_substr_and_count_distinct() {
+    let q = query(
+        "SELECT EXTRACT(YEAR FROM DATE '2024-01-01'), \
+         SUBSTR('abcd', 2, 2), COUNT(DISTINCT a) FROM t",
+    );
+    assert_eq!(
+        q.items,
+        vec![
+            SelectItem::Expr(Expr::Extract {
+                unit: IntervalField::Year,
+                expr: Box::new(Expr::Date {
+                    value: "2024-01-01".into(),
+                    span: Span::new(25, 42),
+                }),
+                span: Span::new(7, 43),
+            }),
+            SelectItem::Expr(Expr::Substr {
+                expr: Box::new(Expr::String {
+                    value: "abcd".into(),
+                    span: Span::new(52, 58),
+                }),
+                start: Box::new(Expr::Number {
+                    value: "2".into(),
+                    span: Span::new(60, 61),
+                }),
+                length: Some(Box::new(Expr::Number {
+                    value: "2".into(),
+                    span: Span::new(63, 64),
+                })),
+                span: Span::new(45, 65),
+            }),
+            SelectItem::Expr(Expr::Aggregate {
+                func: AggFunc::Count,
+                arg: Box::new(Expr::Column(ident("a", 82))),
+                distinct: true,
+                span: Span::new(67, 84),
+            }),
+        ]
+    );
 }
 
 // ---- SHOW TABLES / DESCRIBE ----
