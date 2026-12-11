@@ -1,0 +1,321 @@
+crates/pylon-plan/src/rules.rs
+  s_6cdaa9abbd9915::t_6b0336d2cbcd80 414-426
+  s_6cdaa9abbd9915::t_5da8105474743b 389-410
+crates/pylon-exec/tests/exec.rs
+  s_9291f0f445eaea::t_2431899dfb0b93 839-849
+  s_6cdaa9abbd9915::t_e2ca6185446810 759,762
+  s_6cdaa9abbd9915::t_9a9116c8029c9f 763
+  s_6cdaa9abbd9915::t_39fa6f344e0de5 737,748-749,753,758,760-761,764-789
+  s_6cdaa9abbd9915::t_3e8c2044d55136 790-810
+  s_6cdaa9abbd9915::t_915fb879cb426b 754,819-825
+  s_6cdaa9abbd9915::t_7310845f74272f 811-812,818,826-828
+  s_6cdaa9abbd9915::t_0f0a1e5bec9d80 813-817
+  s_6cdaa9abbd9915::t_1cbbc7f1cfbda2 755,757,829-838
+  s_6cdaa9abbd9915::t_d46da6d12a0713 738-740,745-747
+  s_6cdaa9abbd9915::t_429913aa5a49bf 750-752
+  s_6cdaa9abbd9915::t_aebcbfab6c07dd 756
+crates/pylon-sql/tests/parse.rs
+  s_6cdaa9abbd9915::t_647aad1c9ab171 497,499
+  s_6cdaa9abbd9915::t_a9be29e3dfdd5b 518,520
+  s_9291f0f445eaea::t_2431899dfb0b93 174-187,192-193
+  s_9291f0f445eaea::t_152c0a061835c7 469-480,482-483
+  s_9291f0f445eaea::t_105591af4748a4 190
+  s_9291f0f445eaea::t_21a8b2e9f20fdb 481
+  s_6cdaa9abbd9915::t_39fa6f344e0de5 484-496,498,500-517,519,521-525
+  s_6cdaa9abbd9915::t_8df9b77837be6d 385
+  s_9291f0f445eaea::t_ea38bb3743b4c5 188-189,191
+crates/pylon-sql/src/parser.rs
+  s_9291f0f445eaea::t_55e0106ac4f0db 293-294
+  s_9291f0f445eaea::t_9497fea0294209 490-491,494,503
+  s_6cdaa9abbd9915::t_7310845f74272f 35
+  s_9291f0f445eaea::t_edbc602d6fd93f 289-292,307
+  s_9291f0f445eaea::t_eafa2e16bffea1 25
+  s_9291f0f445eaea::t_8eb6088234c669 492-493,495-502
+  s_6cdaa9abbd9915::t_5ebed784b49204 1189,1204
+  s_6cdaa9abbd9915::t_1bdf00c7cd33e2 680-682,736-738
+  s_6cdaa9abbd9915::t_5c9831478c74e4 781,949-958,1133-1137,1150,1155-1188,1190-1203,1205-1210
+  s_6cdaa9abbd9915::t_060e28e3e12153 679,683-685,735,739-741,766-780,906-908,910-919
+  s_6cdaa9abbd9915::t_77b5dda584bc36 782
+  s_6cdaa9abbd9915::t_13c1bb285814a9 905
+  s_6cdaa9abbd9915::t_4edc0dbfa8d08d 909
+crates/pylon-plan/src/render.rs
+  s_9291f0f445eaea::t_80f485b83fb985 226-227
+  s_7a08b539b319ac::t_52e1b859a3f0a4 228
+crates/pylon-expr/src/lib.rs
+  s_6cdaa9abbd9915::t_dafc8c76b0e511 20,79-110,119-136,283,287-295,312-313,483-484,569-574
+  s_6cdaa9abbd9915::t_3ab41b8b5dc013 33
+  s_6cdaa9abbd9915::t_5f282b5fb7385f 28
+  s_6cdaa9abbd9915::t_fe8235ba87054d 31,34-42,273-282,310,470-480,547-567
+  s_6cdaa9abbd9915::t_40db8a9d8caae6 17,21,111-118
+  s_6cdaa9abbd9915::t_b053d629cf1f59 32
+  s_6cdaa9abbd9915::t_9512c90398db39 481-482
+crates/pylon-expr/src/eval.rs
+  s_6cdaa9abbd9915::t_3ab41b8b5dc013 188,202,278-290,341,350-354,359
+  s_6cdaa9abbd9915::t_d53d98b037389a 208-255
+  s_6cdaa9abbd9915::t_9a42f610aba967 422
+  s_6cdaa9abbd9915::t_fe8235ba87054d 182-187,189-201,203,259-277,291-340,342-349,355-358,360-369
+  s_6cdaa9abbd9915::t_264546a988874e 204-207
+  s_6cdaa9abbd9915::t_874086a136f32a 370
+crates/pylon-sql/src/pretty.rs
+  s_6cdaa9abbd9915::t_5ebed784b49204 274-292
+  s_6cdaa9abbd9915::t_b52120241e27a0 263-273
+  s_9291f0f445eaea::t_8eb6088234c669 61-65
+  s_9291f0f445eaea::t_d6b05681918075 88-90
+  s_9291f0f445eaea::t_2ea4783f9a2210 60,66-67
+crates/pylon-plan/tests/plan.rs
+  s_6cdaa9abbd9915::t_7310845f74272f 108-111,115-118
+  s_9291f0f445eaea::t_95b166b92b2e73 74-75,81-91
+  s_6cdaa9abbd9915::t_915fb879cb426b 112-114
+  s_9291f0f445eaea::t_2431899dfb0b93 196-220
+  s_6cdaa9abbd9915::t_884a84568dd951 95,100
+  s_6cdaa9abbd9915::t_39fa6f344e0de5 73,92-94,96-99,101-102,104-107,195
+  s_9291f0f445eaea::t_8c964aba9af37d 76-80
+  s_6cdaa9abbd9915::t_b575ac86c34d6f 103
+crates/pylon-plan/src/lower.rs
+  s_9291f0f445eaea::t_285f45ee8a71de 240-242
+  s_9291f0f445eaea::t_6057d82857d707 217
+  s_6cdaa9abbd9915::t_20719a04afd25f 1077-1091,1093-1102
+  s_6cdaa9abbd9915::t_eab28fcd9ef505 1092
+  s_9291f0f445eaea::t_749a373d50ddf5 210-213
+  s_6cdaa9abbd9915::t_5da8105474743b 768-787,980-1039
+  s_9291f0f445eaea::t_43e643ebfd173b 372-390,1287,1821,1833
+  s_6cdaa9abbd9915::t_1bdf00c7cd33e2 10-11,26,31-36,62,67,72-117
+  s_9291f0f445eaea::t_5d99a8ed11fa7d 188
+  s_9291f0f445eaea::t_b2d4eb30d7f133 228
+  s_9291f0f445eaea::t_3973fb34b067f0 565-571
+  s_9291f0f445eaea::t_d3030798a3495b 564
+  s_9291f0f445eaea::t_25b5b07b2407c1 190,192
+  s_6cdaa9abbd9915::t_5cbdcb6cd0a1ba 1291-1293
+  s_9291f0f445eaea::t_8eb6088234c669 369-371
+  s_6cdaa9abbd9915::t_a3772e4d309608 789-798
+  s_6cdaa9abbd9915::t_7310845f74272f 1327-1332
+  s_6cdaa9abbd9915::t_8435e4e516a585 1066
+  s_6cdaa9abbd9915::t_e366798447535b 1320,1326
+  s_6cdaa9abbd9915::t_0bf5dbe1183a66 1578
+  s_9291f0f445eaea::t_755a8b51dffcc1 208-209,214-216
+  s_6cdaa9abbd9915::t_3bffe25a5963b4 1313,1321-1325,1334-1338,1348
+  s_6cdaa9abbd9915::t_590c135c33da8f 1040,1395-1409,1579-1638
+  s_9291f0f445eaea::t_86a411a506822b 243,250-251
+  s_9291f0f445eaea::t_a32148f163e51b 182-187,189,191,193-206,218-227,229-239,244-249,252-281
+  s_9291f0f445eaea::t_ed9f9e3746dae0 207
+README.md
+  s_6cdaa9abbd9915::t_333fa9bac276f2 22,24-25,83-84
+  s_9291f0f445eaea::t_710b99e561d6f0 26
+crates/pylon-distributed/tests/distributed_join.rs
+  s_6cdaa9abbd9915::t_a793e5ccdce23e 259-277
+  s_6cdaa9abbd9915::t_68f45fad53b491 99-107,224-230
+  s_6cdaa9abbd9915::t_1d711c1c827ac6 97-98
+crates/pylon-plan/src/lib.rs
+  s_6cdaa9abbd9915::t_6b0336d2cbcd80 29
+  s_6cdaa9abbd9915::t_7c7c1e81533c2a 596-600
+  s_6cdaa9abbd9915::t_409ac785adf7a3 605
+  s_6cdaa9abbd9915::t_be0362ce52f51a 872-876
+  s_6cdaa9abbd9915::t_20719a04afd25f 101,105-111,639-643
+crates/pylon-distributed/src/lib.rs
+  s_6cdaa9abbd9915::t_619f6623fafa83 363
+  s_6cdaa9abbd9915::t_3e8c2044d55136 128-132
+  s_6cdaa9abbd9915::t_2b1676995df3f0 1194,1200-1205,1207,1344-1351,1360,1363-1371,1373-1375,1377-1379,1382-1383,1385-1397,1399-1403,1406,1415,1419-1428
+  s_6cdaa9abbd9915::t_a9fdb4e70ed5e4 286-290
+  s_6cdaa9abbd9915::t_e297e1eb8d29f0 5,13
+  s_6cdaa9abbd9915::t_4c0788fcd6518f 1341,1410-1412
+  s_6cdaa9abbd9915::t_d980cfb500c93d 1343,1352,1405
+  s_6cdaa9abbd9915::t_110526983722e5 1353-1359,1361-1362,1372,1376,1380-1381,1384,1398,1404,1407
+  s_6cdaa9abbd9915::t_4bbf4df7a72087 1429-1430
+.gitignore
+  s_9291f0f445eaea::t_0bbc0fbfdea36a 4-5
+crates/pylon-exec/src/lib.rs
+  s_6cdaa9abbd9915::t_7b7342a40b6d17 863,868
+  s_6cdaa9abbd9915::t_7310845f74272f 1136-1141
+  s_6cdaa9abbd9915::t_20719a04afd25f 1128-1135,1142-1161
+  s_6cdaa9abbd9915::t_040037482e8b09 41
+  s_6cdaa9abbd9915::t_2b1676995df3f0 1600-1612
+  s_6cdaa9abbd9915::t_e297e1eb8d29f0 866
+  s_6cdaa9abbd9915::t_23ab2d20ad4835 1741,1748,1755,1762,1770,1777,1860,1874,1888,1902,1916,1927
+  s_6cdaa9abbd9915::t_5b2bb127707381 491,554-563,849-862,864-865,867,869-871,909-919
+crates/pylon-plan/src/logical.rs
+  s_6cdaa9abbd9915::t_3bffe25a5963b4 87
+crates/pylon-sql/src/ast.rs
+  s_6cdaa9abbd9915::t_7f25e531812bb3 266,271,314-326,349-350
+  s_9291f0f445eaea::t_d95cd07f5088eb 64-65,88
+  s_6cdaa9abbd9915::t_21c7cac4d27ea1 302-313,351-352
+  s_6cdaa9abbd9915::t_7310845f74272f 3-7
+  s_9291f0f445eaea::t_f057d38d24269f 165-170,178
+  s_9291f0f445eaea::t_710b99e561d6f0 163
+crates/pylon-expr/src/fold.rs
+  s_6cdaa9abbd9915::t_3ab41b8b5dc013 84-88
+  s_6cdaa9abbd9915::t_fe8235ba87054d 89-103
+  s_6cdaa9abbd9915::t_bc988e37f5333f 126-129
+  s_6cdaa9abbd9915::t_dafc8c76b0e511 107-119
+crates/pylon-expr/src/serde.rs
+  s_6cdaa9abbd9915::t_40db8a9d8caae6 266-268
+  s_6cdaa9abbd9915::t_dafc8c76b0e511 170-173,175
+  s_6cdaa9abbd9915::t_b053d629cf1f59 153-163,241-264,339-361
+scripts/tpch_queries.py
+  s_6cdaa9abbd9915::t_333fa9bac276f2 285-286,385-386,425-426
+  s_9291f0f445eaea::t_5801d5da93a20c 110,151,263,308,341
+  s_9291f0f445eaea::t_350793e27ebd1e 326
+  s_9291f0f445eaea::t_134c4acd63dbad 91,131,365,403,460,520
+  s_6cdaa9abbd9915::t_9693956c975d85 191-192,219-220,243-244,547
+  s_9291f0f445eaea::t_f579cdc6216155 111,152,264,309,327,342,489
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "723702f243accbc227cb09f9e5acb8bcb486cbde",
+  "prompts": {},
+  "sessions": {
+    "s_6cdaa9abbd9915": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26003-e97a-7b23-8046-bc164027a932",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    },
+    "s_7a08b539b319ac": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25f2d-e305-7460-a8ca-bd459656448f",
+        "model": "minimax-cn/MiniMax-M3.1-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    },
+    "s_9291f0f445eaea": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25f47-6311-72f2-be0e-9cf8bf3d2091",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_040037482e8b09": 1,
+    "t_060e28e3e12153": 1,
+    "t_0bbc0fbfdea36a": 6,
+    "t_0bf5dbe1183a66": 1,
+    "t_0f0a1e5bec9d80": 8,
+    "t_105591af4748a4": 6,
+    "t_110526983722e5": 1,
+    "t_134c4acd63dbad": 6,
+    "t_152c0a061835c7": 6,
+    "t_16bf97163fe1d7": 1,
+    "t_1bdf00c7cd33e2": 1,
+    "t_1cbbc7f1cfbda2": 8,
+    "t_202cb185b9324c": 1,
+    "t_20719a04afd25f": 1,
+    "t_21a8b2e9f20fdb": 6,
+    "t_21c7cac4d27ea1": 1,
+    "t_21edb88af8d4fa": 8,
+    "t_23ab2d20ad4835": 1,
+    "t_2431899dfb0b93": 6,
+    "t_25b5b07b2407c1": 6,
+    "t_264546a988874e": 1,
+    "t_285f45ee8a71de": 6,
+    "t_293c86a9a4d138": 1,
+    "t_2b1676995df3f0": 1,
+    "t_2ea4783f9a2210": 6,
+    "t_333fa9bac276f2": 1,
+    "t_350793e27ebd1e": 6,
+    "t_35978628805a53": 1,
+    "t_35d18926b026fb": 6,
+    "t_38b7c5abdf3b99": 1,
+    "t_3973fb34b067f0": 6,
+    "t_39fa6f344e0de5": 1,
+    "t_3ab41b8b5dc013": 1,
+    "t_3bffe25a5963b4": 1,
+    "t_3e8c2044d55136": 1,
+    "t_409ac785adf7a3": 1,
+    "t_40db8a9d8caae6": 1,
+    "t_43e643ebfd173b": 6,
+    "t_4c0788fcd6518f": 1,
+    "t_55e0106ac4f0db": 6,
+    "t_574d40d5333915": 1,
+    "t_5801d5da93a20c": 6,
+    "t_590c135c33da8f": 1,
+    "t_5b2bb127707381": 1,
+    "t_5c9831478c74e4": 1,
+    "t_5cbdcb6cd0a1ba": 8,
+    "t_5d99a8ed11fa7d": 6,
+    "t_5da8105474743b": 1,
+    "t_5ebed784b49204": 1,
+    "t_5f282b5fb7385f": 1,
+    "t_6057d82857d707": 6,
+    "t_619f6623fafa83": 8,
+    "t_647aad1c9ab171": 1,
+    "t_68f45fad53b491": 1,
+    "t_6afbf2d2f7e1ed": 6,
+    "t_6b0336d2cbcd80": 1,
+    "t_710b99e561d6f0": 6,
+    "t_7310845f74272f": 8,
+    "t_749a373d50ddf5": 6,
+    "t_755a8b51dffcc1": 6,
+    "t_76b8c3078da033": 6,
+    "t_7b7342a40b6d17": 1,
+    "t_7c7c1e81533c2a": 1,
+    "t_7f25e531812bb3": 1,
+    "t_803d635798a385": 1,
+    "t_80f485b83fb985": 6,
+    "t_8435e4e516a585": 1,
+    "t_86a411a506822b": 6,
+    "t_884a84568dd951": 1,
+    "t_8b8feb070fe768": 6,
+    "t_8c964aba9af37d": 6,
+    "t_8df9b77837be6d": 1,
+    "t_8eb6088234c669": 6,
+    "t_9159b4327a385c": 1,
+    "t_915a3c8330fcf4": 1,
+    "t_915fb879cb426b": 8,
+    "t_9497fea0294209": 6,
+    "t_95b166b92b2e73": 6,
+    "t_9607d065b81198": 6,
+    "t_9693956c975d85": 8,
+    "t_9a42f610aba967": 1,
+    "t_9a9116c8029c9f": 1,
+    "t_9b282cbf496341": 1,
+    "t_9bf28059bfb596": 1,
+    "t_9da12cee0f1d6d": 1,
+    "t_a32148f163e51b": 6,
+    "t_a3772e4d309608": 1,
+    "t_a793e5ccdce23e": 1,
+    "t_a9be29e3dfdd5b": 1,
+    "t_a9fdb4e70ed5e4": 1,
+    "t_aa493629e2a1ea": 6,
+    "t_ad944abd2f4e00": 1,
+    "t_b053d629cf1f59": 1,
+    "t_b2d4eb30d7f133": 6,
+    "t_b52120241e27a0": 1,
+    "t_b575ac86c34d6f": 1,
+    "t_bb7ccb655fb31f": 8,
+    "t_bc988e37f5333f": 1,
+    "t_be0362ce52f51a": 1,
+    "t_c1895b3214d242": 6,
+    "t_c57b2f4a0f638e": 6,
+    "t_d055616801882a": 1,
+    "t_d3030798a3495b": 6,
+    "t_d53d98b037389a": 1,
+    "t_d6b05681918075": 6,
+    "t_d77c97243af82f": 1,
+    "t_d8130cf31a52a1": 6,
+    "t_d95cd07f5088eb": 6,
+    "t_d980cfb500c93d": 1,
+    "t_dafc8c76b0e511": 1,
+    "t_dc10fad28f50a2": 6,
+    "t_e297e1eb8d29f0": 1,
+    "t_e2ca6185446810": 1,
+    "t_e366798447535b": 1,
+    "t_e4303ce0015990": 6,
+    "t_ea38bb3743b4c5": 6,
+    "t_eab28fcd9ef505": 1,
+    "t_eafa2e16bffea1": 6,
+    "t_ed9f9e3746dae0": 6,
+    "t_edbc602d6fd93f": 6,
+    "t_eff601d68baa1c": 1,
+    "t_f057d38d24269f": 6,
+    "t_f2ab4dad35d387": 6,
+    "t_f35367f4601f9b": 1,
+    "t_f579cdc6216155": 6,
+    "t_fe8235ba87054d": 1,
+    "t_fec5eca6d2c13e": 1
+  }
+}
