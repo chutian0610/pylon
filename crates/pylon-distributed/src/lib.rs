@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use arrow::datatypes::{Field, SchemaBuilder};
+use arrow::datatypes::SchemaBuilder;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightClient, FlightData, FlightDescriptor, FlightInfo,
@@ -10,7 +10,7 @@ use arrow_flight::{
 };
 use futures_util::{Stream, StreamExt};
 use pylon_exec::PipelineDriver;
-use pylon_expr::{BinaryOp, Expr};
+use pylon_expr::Expr;
 use pylon_plan::{Operator, Pipeline};
 use pylon_table::{ParquetDirFormat, TableFormat};
 use tonic::transport::{Endpoint, Server};
@@ -123,6 +123,11 @@ pub fn encode_fragment(
     if !pipeline.join_stages.is_empty() {
         return Err(FragmentError::Encode(
             "distributed fragments do not yet support joins".to_string(),
+        ));
+    }
+    if !pipeline.subqueries.is_empty() {
+        return Err(FragmentError::Encode(
+            "remote fragments do not support subqueries".to_string(),
         ));
     }
     if pipeline.sort.is_some() {
@@ -278,6 +283,11 @@ fn wire_operator(operator: &Operator) -> std::result::Result<WireOperator, Fragm
 fn wire_aggregate_spec(
     spec: &pylon_plan::AggregateSpec,
 ) -> std::result::Result<WireAggregateSpec, FragmentError> {
+    if spec.aggs.iter().any(|agg| agg.distinct) {
+        return Err(FragmentError::Encode(
+            "distinct aggregates are not yet supported by remote fragments".to_string(),
+        ));
+    }
     Ok(WireAggregateSpec {
         keys: spec
             .keys
@@ -350,6 +360,7 @@ fn local_aggregate_spec(
                             .map_err(|error| FragmentError::Decode(error.to_string()))?,
                         name: agg.name.clone(),
                         data_type: wire_data_type(&agg.data_type)?,
+                        distinct: false,
                     })
                 },
             )
@@ -1164,258 +1175,6 @@ fn fragment_for_scan(
     })
 }
 
-fn split_join_inputs(
-    ops: &[Operator],
-    probe_schema: arrow::datatypes::SchemaRef,
-    build_schema: arrow::datatypes::SchemaRef,
-) -> Result<SplitJoinInputs, CoordinatorError> {
-    let probe_width = probe_schema.fields().len();
-    let build_width = build_schema.fields().len();
-    let mut probe_filters = Vec::new();
-    let mut build_filters = Vec::new();
-    let mut remaining_ops = Vec::new();
-    let mut probe_expressions = Vec::new();
-    let mut build_expressions = Vec::new();
-    let mut probe_project_schema = SchemaBuilder::from(probe_schema.as_ref().clone());
-    let mut build_project_schema = SchemaBuilder::from(build_schema.as_ref().clone());
-    let wire = |expr: &Expr| -> Result<_, CoordinatorError> {
-        pylon_expr::serde::WireExpr::try_from(expr)
-            .map_err(|error| CoordinatorError::Fragment(FragmentError::Encode(error.to_string())))
-    };
-    let all_probe =
-        |refs: &[usize]| !refs.is_empty() && refs.iter().all(|index| *index < probe_width);
-    let all_build =
-        |refs: &[usize]| !refs.is_empty() && refs.iter().all(|index| *index >= probe_width);
-
-    for operator in ops {
-        match operator {
-            Operator::Filter { predicate } => {
-                let mut conjuncts = Vec::new();
-                split_expr_conjuncts(predicate, &mut conjuncts);
-                let mut side_unresolved = Vec::new();
-                for conjunct in conjuncts {
-                    let refs = conjunct.column_refs();
-                    if all_probe(&refs) {
-                        probe_filters.push(WireOperator::Filter {
-                            predicate: wire(&conjunct)?,
-                        });
-                    } else if all_build(&refs) {
-                        let remapped = remap_build_expr(conjunct, probe_width);
-                        build_filters.push(WireOperator::Filter {
-                            predicate: wire(&remapped)?,
-                        });
-                    } else {
-                        side_unresolved.push(conjunct);
-                    }
-                }
-                if !side_unresolved.is_empty() {
-                    let predicate = side_unresolved
-                        .into_iter()
-                        .reduce(|left, right| {
-                            Expr::binary(BinaryOp::And, left, right)
-                                .unwrap_or_else(|_| unreachable!("AND of two predicates is valid"))
-                        })
-                        .expect("unresolved filters are non-empty");
-                    remaining_ops.push(Operator::Filter { predicate });
-                }
-            }
-            Operator::Project { exprs, schema } => {
-                enum ProjectSide {
-                    Probe,
-                    Build,
-                    Joined,
-                }
-                let mut classified = Vec::with_capacity(exprs.len());
-                for (index, expr) in exprs.iter().enumerate() {
-                    let refs = expr.column_refs();
-                    let output_type = schema.field(index).data_type().clone();
-                    if all_probe(&refs) || refs.is_empty() {
-                        let probe_index = probe_width + probe_expressions.len();
-                        let name = format!("__pylon_prejoin_probe_{probe_index}");
-                        probe_expressions.push(expr.clone());
-                        probe_project_schema.push(Field::new(&name, output_type.clone(), true));
-                        classified.push((ProjectSide::Probe, expr.clone(), output_type));
-                    } else if all_build(&refs) {
-                        let build_index = build_width + build_expressions.len();
-                        let name = format!("__pylon_prejoin_build_{build_index}");
-                        build_expressions.push(remap_build_expr(expr.clone(), probe_width));
-                        build_project_schema.push(Field::new(&name, output_type.clone(), true));
-                        classified.push((ProjectSide::Build, expr.clone(), output_type));
-                    } else {
-                        classified.push((ProjectSide::Joined, expr.clone(), output_type));
-                    }
-                }
-                let probe_extra_count = probe_expressions.len();
-                let mut probe_extra_index = 0;
-                let mut build_extra_index = 0;
-                let mut remaining_expressions = Vec::with_capacity(classified.len());
-                for (side, expr, output_type) in classified {
-                    let mapped = match side {
-                        ProjectSide::Probe => {
-                            let index = probe_width + probe_extra_index;
-                            probe_extra_index += 1;
-                            Some((index, format!("__pylon_prejoin_probe_{index}")))
-                        }
-                        ProjectSide::Build => {
-                            let build_index = build_width + build_extra_index;
-                            build_extra_index += 1;
-                            let index = probe_width + probe_extra_count + build_index;
-                            Some((index, format!("__pylon_prejoin_build_{build_index}")))
-                        }
-                        ProjectSide::Joined => None,
-                    };
-                    if let Some((index, name)) = mapped {
-                        remaining_expressions.push(Expr::Column {
-                            index,
-                            name: name.into(),
-                            data_type: output_type,
-                        });
-                    } else {
-                        remaining_expressions.push(expr);
-                    }
-                }
-                remaining_ops.push(Operator::Project {
-                    exprs: remaining_expressions,
-                    schema: schema.clone(),
-                });
-            }
-        }
-    }
-
-    let probe_project_schema = std::sync::Arc::new(probe_project_schema.finish());
-    let build_project_schema = std::sync::Arc::new(build_project_schema.finish());
-    if !probe_expressions.is_empty() {
-        let identity_expressions = (0..probe_width).map(|index| Expr::Column {
-            index,
-            name: probe_schema.field(index).name().clone().into(),
-            data_type: probe_schema.field(index).data_type().clone(),
-        });
-        probe_filters.push(WireOperator::Project {
-            exprs: identity_expressions
-                .chain(probe_expressions)
-                .map(|expr| wire(&expr))
-                .collect::<Result<Vec<_>, _>>()?,
-            schema: encode_schema(&probe_project_schema)?,
-        });
-    }
-    if !build_expressions.is_empty() {
-        let identity_expressions = (0..build_width).map(|index| Expr::Column {
-            index,
-            name: build_schema.field(index).name().clone().into(),
-            data_type: build_schema.field(index).data_type().clone(),
-        });
-        build_filters.push(WireOperator::Project {
-            exprs: identity_expressions
-                .chain(build_expressions)
-                .map(|expr| wire(&expr))
-                .collect::<Result<Vec<_>, _>>()?,
-            schema: encode_schema(&build_project_schema)?,
-        });
-    }
-
-    Ok(SplitJoinInputs {
-        probe: probe_filters,
-        build: build_filters,
-        remaining: remaining_ops,
-        probe_schema: probe_project_schema,
-        build_schema: build_project_schema,
-    })
-}
-
-struct SplitJoinInputs {
-    probe: Vec<WireOperator>,
-    build: Vec<WireOperator>,
-    remaining: Vec<Operator>,
-    probe_schema: arrow::datatypes::SchemaRef,
-    build_schema: arrow::datatypes::SchemaRef,
-}
-
-fn split_expr_conjuncts(expr: &Expr, output: &mut Vec<Expr>) {
-    if let Expr::Binary {
-        op: BinaryOp::And,
-        left,
-        right,
-        ..
-    } = expr
-    {
-        split_expr_conjuncts(left, output);
-        split_expr_conjuncts(right, output);
-    } else {
-        output.push(expr.clone());
-    }
-}
-
-fn remap_build_expr(expr: Expr, probe_width: usize) -> Expr {
-    match expr {
-        Expr::Column {
-            mut index,
-            name,
-            data_type,
-        } => {
-            if index >= probe_width {
-                index -= probe_width;
-            }
-            Expr::Column {
-                index,
-                name,
-                data_type,
-            }
-        }
-        Expr::Literal { value, data_type } => Expr::Literal { value, data_type },
-        Expr::Cast { expr, to } => Expr::Cast {
-            expr: Box::new(remap_build_expr(*expr, probe_width)),
-            to,
-        },
-        Expr::Not { expr } => Expr::Not {
-            expr: Box::new(remap_build_expr(*expr, probe_width)),
-        },
-        Expr::Neg { expr, data_type } => Expr::Neg {
-            expr: Box::new(remap_build_expr(*expr, probe_width)),
-            data_type,
-        },
-        Expr::IsNull { expr, negated } => Expr::IsNull {
-            expr: Box::new(remap_build_expr(*expr, probe_width)),
-            negated,
-        },
-        Expr::Binary {
-            op,
-            left,
-            right,
-            data_type,
-        } => Expr::Binary {
-            op,
-            left: Box::new(remap_build_expr(*left, probe_width)),
-            right: Box::new(remap_build_expr(*right, probe_width)),
-            data_type,
-        },
-        Expr::Like {
-            expr,
-            pattern,
-            negated,
-        } => Expr::Like {
-            expr: Box::new(remap_build_expr(*expr, probe_width)),
-            pattern: Box::new(remap_build_expr(*pattern, probe_width)),
-            negated,
-        },
-        Expr::Case {
-            when_thens,
-            else_expr,
-        } => Expr::Case {
-            when_thens: when_thens
-                .into_iter()
-                .map(|(when, then)| {
-                    (
-                        remap_build_expr(when, probe_width),
-                        remap_build_expr(then, probe_width),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr.map(|expr| Box::new(remap_build_expr(*expr, probe_width))),
-        },
-        Expr::Subquery { value } => Expr::Subquery { value },
-    }
-}
-
 fn join_key_indices(
     keys: &[Expr],
     schema: &arrow::datatypes::SchemaRef,
@@ -1432,39 +1191,20 @@ fn join_key_indices(
 
 fn require_supported_join_pipeline(
     pipeline: &Pipeline,
-) -> Result<&pylon_plan::JoinStage, CoordinatorError> {
-    if pipeline.sort.is_some() {
-        return Err(CoordinatorError::UnsupportedCapability {
-            what: "distributed join ordering".to_string(),
-        });
-    }
-    if pipeline.limit.is_some() {
-        return Err(CoordinatorError::UnsupportedCapability {
-            what: "distributed join limits".to_string(),
-        });
-    }
-    if pipeline.aggregate.is_some() {
-        return Err(CoordinatorError::UnsupportedCapability {
-            what: "aggregation above distributed join".to_string(),
-        });
-    }
+) -> Result<&[pylon_plan::JoinStage], CoordinatorError> {
     if pipeline.source_pipeline.is_some() || !pipeline.subqueries.is_empty() {
         return Err(CoordinatorError::UnsupportedCapability {
             what: "CTE or subquery join inputs".to_string(),
         });
     }
-    if pipeline.join_stages.len() != 1 {
-        return Err(CoordinatorError::UnsupportedCapability {
-            what: "chained distributed joins".to_string(),
-        });
+    for stage in pipeline.join_stages.iter() {
+        if stage.build_scan.is_none() || stage.build_pipeline.is_some() {
+            return Err(CoordinatorError::UnsupportedCapability {
+                what: "derived distributed join build inputs".to_string(),
+            });
+        }
     }
-    let stage = &pipeline.join_stages[0];
-    if stage.build_scan.is_none() || stage.build_pipeline.is_some() {
-        return Err(CoordinatorError::UnsupportedCapability {
-            what: "derived distributed join build inputs".to_string(),
-        });
-    }
-    Ok(stage)
+    Ok(&pipeline.join_stages)
 }
 
 fn add_exchange_batches(
@@ -1598,97 +1338,94 @@ pub async fn run_distributed_join(
         ));
     }
     let pipeline = pylon_plan::plan(sql, format)?;
-    let stage = require_supported_join_pipeline(&pipeline)?;
-    let build_schema =
-        stage
-            .build_schema
-            .clone()
-            .ok_or_else(|| CoordinatorError::UnsupportedCapability {
-                what: "join build schema".to_string(),
-            })?;
-    let inputs = split_join_inputs(
-        &pipeline.ops,
-        pipeline.scan_schema.clone(),
-        build_schema.clone(),
-    )?;
-    let original_probe_width = pipeline.scan_schema.fields().len();
-    let original_build_width = build_schema.fields().len();
-    let mut join_spec = stage.spec.clone();
-    let mut extended_join_schema = SchemaBuilder::from(join_spec.schema.as_ref().clone());
-    for field in inputs
-        .probe_schema
-        .fields()
-        .iter()
-        .skip(original_probe_width)
-    {
-        extended_join_schema.push(field.as_ref().clone());
-    }
-    for field in inputs
-        .build_schema
-        .fields()
-        .iter()
-        .skip(original_build_width)
-    {
-        extended_join_schema.push(field.as_ref().clone());
-    }
-    join_spec.schema = std::sync::Arc::new(extended_join_schema.finish());
-    let probe_fragment = fragment_for_scan(
-        &pipeline.table,
-        &pipeline.scan,
-        &inputs.probe_schema,
-        inputs.probe,
-    )?;
-    let build_scan = stage.build_scan.as_ref().expect("checked above");
-    let build_fragment = fragment_for_scan(
-        &stage.build_table,
-        build_scan,
-        &inputs.build_schema,
-        inputs.build,
-    )?;
-
-    let probe_batches = scan_join_input(endpoints, &probe_fragment).await?;
-    let build_batches = scan_join_input(endpoints, &build_fragment).await?;
-    add_exchange_batches(add_exchange_batches(0, &probe_batches)?, &build_batches)?;
-    let probe_key_indices = join_key_indices(&stage.spec.probe_keys, &inputs.probe_schema)?;
-    let build_key_indices = join_key_indices(&stage.spec.build_keys, &inputs.build_schema)?;
-    let probe_partitions =
-        hash_partition_batches_by_columns(&probe_batches, &probe_key_indices, endpoints.len())?;
-    let mut build_partitions =
-        hash_partition_batches_by_columns(&build_batches, &build_key_indices, endpoints.len())?;
-
-    let mut request = JoinExchangeRequest {
-        join_spec: wire_join_spec(&join_spec)?,
-        probe_schema: encode_schema(&inputs.probe_schema)?,
-        build_schema: encode_schema(&inputs.build_schema)?,
-        post_join_projection: inputs
-            .remaining
-            .iter()
-            .map(wire_operator)
-            .collect::<Result<Vec<_>, _>>()?,
-        output_schema: encode_schema(&pipeline.output_schema)?,
-        probe_row_count: 0,
-        memory_limit_bytes: JOIN_EXCHANGE_MEMORY_LIMIT_BYTES,
-    };
+    let stages = require_supported_join_pipeline(&pipeline)?;
     let mut combined_batches = Vec::new();
-    for ((index, endpoint), probe_batches) in endpoints.iter().enumerate().zip(probe_partitions) {
-        let build_batches = std::mem::take(&mut build_partitions[index]);
-        request.probe_row_count = probe_batches
-            .iter()
-            .map(arrow::array::RecordBatch::num_rows)
-            .sum();
-        let result =
-            exchange_join_with_worker(endpoint, &request, probe_batches, build_batches).await?;
-        if result.schema != pipeline.output_schema {
-            return Err(CoordinatorError::Fragment(FragmentError::Decode(
-                "join exchange output schema differs from planned output".to_string(),
-            )));
+    let mut current_schema = pipeline.scan_schema.clone();
+    for (stage_index, stage) in stages.iter().enumerate() {
+        let build_schema =
+            stage
+                .build_schema
+                .clone()
+                .ok_or_else(|| CoordinatorError::UnsupportedCapability {
+                    what: "join build schema".to_string(),
+                })?;
+        let probe_schema = current_schema.clone();
+        let mut join_spec = stage.spec.clone();
+        let mut stage_schema = SchemaBuilder::from(probe_schema.as_ref().clone());
+        for field in build_schema.fields() {
+            stage_schema.push(field.as_ref().clone());
         }
-        combined_batches.extend(result.batches);
+        join_spec.schema = std::sync::Arc::new(stage_schema.finish());
+
+        let probe_batches = if stage_index == 0 {
+            let probe_fragment =
+                fragment_for_scan(&pipeline.table, &pipeline.scan, &probe_schema, Vec::new())?;
+            scan_join_input(endpoints, &probe_fragment).await?
+        } else {
+            std::mem::take(&mut combined_batches)
+        };
+        let build_scan = stage.build_scan.as_ref().expect("checked above");
+        let build_fragment =
+            fragment_for_scan(&stage.build_table, build_scan, &build_schema, Vec::new())?;
+        let build_batches = scan_join_input(endpoints, &build_fragment).await?;
+        add_exchange_batches(add_exchange_batches(0, &probe_batches)?, &build_batches)?;
+        let probe_key_indices = join_key_indices(&stage.spec.probe_keys, &probe_schema)?;
+        let build_key_indices = join_key_indices(&stage.spec.build_keys, &build_schema)?;
+        let probe_partitions =
+            hash_partition_batches_by_columns(&probe_batches, &probe_key_indices, endpoints.len())?;
+        let build_partitions =
+            hash_partition_batches_by_columns(&build_batches, &build_key_indices, endpoints.len())?;
+
+        let mut request = JoinExchangeRequest {
+            join_spec: wire_join_spec(&join_spec)?,
+            probe_schema: encode_schema(&probe_schema)?,
+            build_schema: encode_schema(&build_schema)?,
+            post_join_projection: Vec::new(),
+            output_schema: encode_schema(&join_spec.schema)?,
+            probe_row_count: 0,
+            memory_limit_bytes: JOIN_EXCHANGE_MEMORY_LIMIT_BYTES,
+        };
+        let is_last_stage = stage_index == stages.len() - 1;
+        for ((endpoint, probe_batches), build_batches) in
+            endpoints.iter().zip(probe_partitions).zip(build_partitions)
+        {
+            request.probe_row_count = probe_batches
+                .iter()
+                .map(arrow::array::RecordBatch::num_rows)
+                .sum();
+            let result =
+                exchange_join_with_worker(endpoint, &request, probe_batches, build_batches).await?;
+            if result.schema != join_spec.schema {
+                return Err(CoordinatorError::Fragment(FragmentError::Decode(
+                    "join exchange output schema differs from planned join output".to_string(),
+                )));
+            }
+            combined_batches.extend(result.batches);
+        }
+        current_schema = join_spec.schema.clone();
+        if !is_last_stage && combined_batches.is_empty() {
+            combined_batches.push(empty_exchange_batch(&join_spec.schema)?);
+        }
     }
+    let result_batches = PipelineDriver::default()
+        .run_prebuilt_post_join(&pipeline, combined_batches)
+        .map_err(|error| CoordinatorError::Fragment(FragmentError::Execute(error.to_string())))?;
     Ok(pylon_plan::QueryResult {
         schema: pipeline.output_schema,
-        batches: combined_batches,
+        batches: result_batches,
     })
+}
+
+fn empty_exchange_batch(
+    schema: &arrow::datatypes::SchemaRef,
+) -> Result<arrow::array::RecordBatch, CoordinatorError> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| arrow::array::new_null_array(field.data_type(), 0))
+        .collect::<Vec<_>>();
+    arrow::array::RecordBatch::try_new(schema.clone(), columns)
+        .map_err(|error| CoordinatorError::Fragment(FragmentError::Execute(error.to_string())))
 }
 
 /// 多 Worker 分布式 GROUP BY：partial → hash shuffle (DoExchange) → final merge。

@@ -1,8 +1,10 @@
 //! 自有 AST。节点都带 [`Span`]，供 planner 等下游在绑定错误里复用位置信息。
 //!
-//! 范围严格跟随里程碑 SQL 面（ADR-0001）：SELECT 查询（表达式 / WHERE / GROUP BY /
-//! 聚合 / DISTINCT / ORDER BY / LIMIT / 左深显式 JOIN 和别名）+ SHOW TABLES +
-//! DESCRIBE。子查询、WITH、HAVING、窗口函数明确不在 AST 里。
+//! 范围跟随当前 SELECT 语法面（ADR-0001）：表达式 / WHERE / GROUP BY / HAVING /
+//! 聚合（含 COUNT(DISTINCT)）/ DISTINCT / 显式别名 / ORDER BY / LIMIT / CTE /
+//! 非相关 scalar、IN/NOT IN 与 EXISTS 子查询 / FROM 子查询 / EXTRACT / SUBSTR /
+//! 左深显式与 SQL-86 comma JOIN / SHOW TABLES / DESCRIBE。
+//! 相关子查询和窗口函数不在当前 AST 语义里。
 
 /// 源文本中的字节区间 `[start, end)`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub struct Query {
     pub from: TableRef,
     /// 显式 JOIN 边，按 SQL 文本顺序形成左深链。
     pub joins: Vec<Join>,
+    /// SQL-86 逗号 JOIN 的右侧表，按文本顺序追加到左深链。
+    pub comma_joins: Vec<TableRef>,
     /// WHERE 谓词
     pub selection: Option<Expr>,
     /// GROUP BY 键（空 = 无 GROUP BY，全局聚合留给 planner 判定合法性）
@@ -81,6 +85,7 @@ impl Query {
             .into_iter()
             .chain(self.items.iter().map(SelectItem::span))
             .chain(self.joins.iter().map(Join::span))
+            .chain(self.comma_joins.iter().map(TableRef::span))
             .chain(self.selection.iter().map(Expr::span))
             .chain(self.group_by.iter().map(Expr::span))
             .chain(self.having.iter().map(Expr::span))
@@ -155,8 +160,14 @@ pub enum JoinKind {
 pub enum SelectItem {
     /// `*`
     Wildcard(Span),
-    /// 表达式投影（M1 无别名，列名由 planner 推导）
+    /// 表达式投影；无别名时列名由 planner 推导
     Expr(Expr),
+    /// `expr [AS] alias`
+    Aliased {
+        expr: Expr,
+        alias: Ident,
+        span: Span,
+    },
 }
 
 impl SelectItem {
@@ -164,6 +175,7 @@ impl SelectItem {
         match self {
             SelectItem::Wildcard(span) => *span,
             SelectItem::Expr(e) => e.span(),
+            SelectItem::Aliased { span, .. } => *span,
         }
     }
 }
@@ -251,10 +263,12 @@ pub enum Expr {
         span: Span,
     },
     /// `COUNT/SUM/MIN/MAX/AVG(<表达式>)`；`COUNT(*)` 单独为 [`Expr::CountStar`]。
+    /// `DISTINCT` 标记仅对 COUNT 有意义。
     /// 聚合内 DISTINCT 不在 M1 面（DISTINCT 只作 `SELECT DISTINCT`）。
     Aggregate {
         func: AggFunc,
         arg: Box<Expr>,
+        distinct: bool,
         span: Span,
     },
     CountStar(Span),
@@ -285,6 +299,31 @@ pub enum Expr {
         negated: bool,
         span: Span,
     },
+    /// `(SELECT expr ...)`；只允许非相关、单行单列。
+    ScalarSubquery {
+        query: Box<Query>,
+        span: Span,
+    },
+    /// `expr [NOT] IN (SELECT ...)`；只允许非相关、单列。
+    InSubquery {
+        expr: Box<Expr>,
+        query: Box<Query>,
+        negated: bool,
+        span: Span,
+    },
+    /// `EXTRACT(unit FROM expr)`
+    Extract {
+        unit: IntervalField,
+        expr: Box<Expr>,
+        span: Span,
+    },
+    /// `SUBSTR(expr, start [, length])`
+    Substr {
+        expr: Box<Expr>,
+        start: Box<Expr>,
+        length: Option<Box<Expr>>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -307,6 +346,10 @@ impl Expr {
             Expr::Like { span, .. } => *span,
             Expr::InList { span, .. } => *span,
             Expr::Exists { span, .. } => *span,
+            Expr::Extract { span, .. } => *span,
+            Expr::Substr { span, .. } => *span,
+            Expr::ScalarSubquery { span, .. } => *span,
+            Expr::InSubquery { span, .. } => *span,
         }
     }
 }

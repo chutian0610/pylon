@@ -22,6 +22,7 @@
 use nom::combinator::{cut, map, opt};
 use nom::error::{ErrorKind, ParseError};
 use nom::multi::{many0, separated_list1};
+use nom::sequence::preceded;
 use nom::{IResult, Input, Needed, Parser};
 
 use crate::ast::{
@@ -31,7 +32,7 @@ use crate::ast::{
 use crate::error::SyntaxError;
 use crate::lexer::{Tok, Token, tokenize};
 
-/// 解析单条语句（M1 面：SELECT 查询 / SHOW TABLES / DESCRIBE）。
+/// 解析单条语句（SELECT 查询 / SHOW TABLES / DESCRIBE）。
 pub fn parse(source: &str) -> Result<Statement, SyntaxError> {
     let tokens = tokenize(source)?;
     let (rest, stmt) = parse_statement(Tokens(&tokens)).map_err(|e| to_syntax_error(e, source))?;
@@ -285,6 +286,12 @@ fn parse_query_body(input: Tokens<'_>) -> PResult<'_, Query> {
     let (rest, _) = from_keyword(rest)?;
     let (rest, from) = table_ref(rest)?;
     let (rest, joins) = many0(join_clause).parse(rest)?;
+    let (rest, comma_joins) = opt(preceded(
+        punct(Tok::Comma, "','"),
+        separated_list1(punct(Tok::Comma, "','"), table_ref),
+    ))
+    .parse(rest)?;
+    let comma_joins = comma_joins.unwrap_or_default();
     let (rest, selection) = opt(where_clause).parse(rest)?;
     let (rest, group_by) = opt(group_by_clause).parse(rest)?;
     let (rest, having) = opt(having_clause).parse(rest)?;
@@ -297,6 +304,7 @@ fn parse_query_body(input: Tokens<'_>) -> PResult<'_, Query> {
             items,
             from,
             joins,
+            comma_joins,
             selection,
             group_by: group_by.unwrap_or_default(),
             having,
@@ -479,6 +487,20 @@ fn select_item(input: Tokens<'_>) -> PResult<'_, SelectItem> {
         Err(nom::Err::Error(_)) => return expected(input, "an expression or '*'"),
         Err(deliberate) => return Err(deliberate),
     };
+    if is_word(rest.first(), "AS") {
+        let after_as = rest.take_from(1);
+        let (rest, alias) =
+            cut_after("column alias after AS", ident("column alias")).parse(after_as)?;
+        let span = e.span().merge(alias.span);
+        return Ok((
+            rest,
+            SelectItem::Aliased {
+                expr: e,
+                alias,
+                span,
+            },
+        ));
+    }
     Ok((rest, SelectItem::Expr(e)))
 }
 
@@ -654,6 +676,13 @@ fn expr_predicate(input: Tokens<'_>) -> PResult<'_, Expr> {
                 ));
             } else if is_word(after_not.first(), "IN") {
                 let after_in = after_not.take_from(1);
+                if after_in.first().tok == Tok::LParen
+                    && after_in
+                        .second()
+                        .is_some_and(|token| is_word(token, "SELECT"))
+                {
+                    return parse_in_subquery(left, after_in, true);
+                }
                 let (r, values) = in_list_values(after_in)?;
                 let span = left.span().merge(r.first().span);
                 return Ok((
@@ -703,6 +732,13 @@ fn expr_predicate(input: Tokens<'_>) -> PResult<'_, Expr> {
 
     if is_word(t, "IN") {
         let after_in = rest.take_from(1);
+        if after_in.first().tok == Tok::LParen
+            && after_in
+                .second()
+                .is_some_and(|token| is_word(token, "SELECT"))
+        {
+            return parse_in_subquery(left, after_in, false);
+        }
         let (r, values) = in_list_values(after_in)?;
         let span = left.span().merge(r.first().span);
         return Ok((
@@ -725,6 +761,23 @@ fn in_list_values(input: Tokens<'_>) -> PResult<'_, Vec<Expr>> {
         separated_list1(punct(Tok::Comma, "','"), cut(expr_additive)).parse(rest)?;
     let (rest, _) = cut_after("')' after IN list", punct(Tok::RParen, "')'")).parse(rest)?;
     Ok((rest, values))
+}
+
+fn parse_in_subquery(left: Expr, input: Tokens<'_>, negated: bool) -> PResult<'_, Expr> {
+    let after_paren = input.take_from(1);
+    let (rest, query) =
+        cut_after("a SELECT after IN ('", cut(parse_query_body)).parse(after_paren)?;
+    let (rest, _) = cut_after("')' after IN subquery", punct(Tok::RParen, "')'")).parse(rest)?;
+    let span = left.span().merge(rest.first().span);
+    Ok((
+        rest,
+        Expr::InSubquery {
+            expr: Box::new(left),
+            query: Box::new(query),
+            negated,
+            span,
+        },
+    ))
 }
 
 fn expr_additive(input: Tokens<'_>) -> PResult<'_, Expr> {
@@ -849,6 +902,21 @@ fn expr_primary(input: Tokens<'_>) -> PResult<'_, Expr> {
             },
         ),
         Tok::LParen => {
+            if input.second().is_some_and(|token| is_word(token, "SELECT")) {
+                let after = input.take_from(1);
+                let (rest, query) =
+                    cut_after("a SELECT after '('", cut(parse_query_body)).parse(after)?;
+                let span = query.span();
+                let (rest, _) = cut_after("')' after scalar subquery", punct(Tok::RParen, "')'"))
+                    .parse(rest)?;
+                return Ok((
+                    rest,
+                    Expr::ScalarSubquery {
+                        query: Box::new(query),
+                        span,
+                    },
+                ));
+            }
             let after = input.take_from(1);
             let (rest, e) = cut_after("an expression after '('", expr).parse(after)?;
             let (rest, _) = cut_after("')'", punct(Tok::RParen, "')'")).parse(rest)?;
@@ -877,6 +945,16 @@ fn expr_primary(input: Tokens<'_>) -> PResult<'_, Expr> {
             }
             if w.eq_ignore_ascii_case("EXISTS") {
                 return exists_expr(input, false);
+            }
+            if w.eq_ignore_ascii_case("EXTRACT")
+                && input.second().is_some_and(|s| s.tok == Tok::LParen)
+            {
+                return extract_expr(input);
+            }
+            if (w.eq_ignore_ascii_case("SUBSTR") || w.eq_ignore_ascii_case("SUBSTRING"))
+                && input.second().is_some_and(|s| s.tok == Tok::LParen)
+            {
+                return substr_expr(input);
             }
             if agg_func(w).is_some() && input.second().is_some_and(|s| s.tok == Tok::LParen) {
                 return aggregate(input);
@@ -1052,6 +1130,11 @@ fn aggregate(input: Tokens<'_>) -> PResult<'_, Expr> {
         return Ok((rest, Expr::CountStar(func_tok.span.merge(close.span))));
     }
 
+    let (rest, distinct) = if is_word(rest.first(), "DISTINCT") {
+        (rest.take_from(1), true)
+    } else {
+        (rest, false)
+    };
     let (rest, arg) = cut_after("an aggregate argument", expr).parse(rest)?;
     let (rest, close) = cut_after(
         "')' after the aggregate argument",
@@ -1064,7 +1147,64 @@ fn aggregate(input: Tokens<'_>) -> PResult<'_, Expr> {
         Expr::Aggregate {
             func,
             arg: Box::new(arg),
+            distinct,
             span,
+        },
+    ))
+}
+
+fn extract_expr(input: Tokens<'_>) -> PResult<'_, Expr> {
+    let start_tok = input.first();
+    let after_paren = input.take_from(2);
+    let unit_tok = after_paren.first();
+    let Tok::Word(word) = &unit_tok.tok else {
+        return Err(nom::Err::Failure(PError::expected(
+            unit_tok,
+            "an EXTRACT unit",
+        )));
+    };
+    let Some(unit) = interval_field(word) else {
+        return Err(nom::Err::Failure(PError::expected(
+            unit_tok,
+            "an EXTRACT unit (YEAR, MONTH, DAY, HOUR, MINUTE, or SECOND)",
+        )));
+    };
+    let after_unit = after_paren.take_from(1);
+    let (rest, _) = cut_after("FROM after EXTRACT unit", keyword("FROM")).parse(after_unit)?;
+    let (rest, expr) = cut_after("an expression after EXTRACT FROM", expr).parse(rest)?;
+    let (rest, end_tok) = cut_after("')' after EXTRACT", punct(Tok::RParen, "')'")).parse(rest)?;
+    Ok((
+        rest,
+        Expr::Extract {
+            unit,
+            expr: Box::new(expr),
+            span: start_tok.span.merge(end_tok.span),
+        },
+    ))
+}
+
+fn substr_expr(input: Tokens<'_>) -> PResult<'_, Expr> {
+    let start_tok = input.first();
+    let rest = input.take_from(2);
+    let (rest, value) = cut_after("an expression after SUBSTR", expr).parse(rest)?;
+    let (rest, _) = cut_after("',' after SUBSTR value", punct(Tok::Comma, "','")).parse(rest)?;
+    let (rest, start) = cut_after("a start expression after SUBSTR", expr).parse(rest)?;
+    let (rest, length) = if rest.first().tok == Tok::Comma {
+        let after_comma = rest.take_from(1);
+        let (rest, length) =
+            cut_after("a length expression after SUBSTR", expr).parse(after_comma)?;
+        (rest, Some(Box::new(length)))
+    } else {
+        (rest, None)
+    };
+    let (rest, end_tok) = cut_after("')' after SUBSTR", punct(Tok::RParen, "')'")).parse(rest)?;
+    Ok((
+        rest,
+        Expr::Substr {
+            expr: Box::new(value),
+            start: Box::new(start),
+            length,
+            span: start_tok.span.merge(end_tok.span),
         },
     ))
 }

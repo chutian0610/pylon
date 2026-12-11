@@ -81,8 +81,41 @@ pub fn fold(expr: &Expr) -> Expr {
             when_thens: when_thens.iter().map(|(c, r)| (fold(c), fold(r))).collect(),
             else_expr: else_expr.as_ref().map(|e| Box::new(fold(e))),
         },
+        Expr::Extract {
+            unit,
+            expr,
+            data_type,
+        } => Expr::Extract {
+            unit: *unit,
+            expr: Box::new(fold(expr)),
+            data_type: data_type.clone(),
+        },
+        Expr::Substr {
+            expr,
+            start,
+            length,
+            data_type,
+        } => Expr::Substr {
+            expr: Box::new(fold(expr)),
+            start: Box::new(fold(start)),
+            length: length.as_ref().map(|length| Box::new(fold(length))),
+            data_type: data_type.clone(),
+        },
         Expr::Subquery { value } => Expr::Subquery {
             value: value.clone(),
+        },
+        Expr::ScalarSubquery { value, data_type } => Expr::ScalarSubquery {
+            value: value.clone(),
+            data_type: data_type.clone(),
+        },
+        Expr::InSubquery {
+            expr,
+            value,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(fold(expr)),
+            value: value.clone(),
+            negated: *negated,
         },
     };
     literalize(folded)
@@ -90,8 +123,10 @@ pub fn fold(expr: &Expr) -> Expr {
 
 /// 若 `expr` 不引用任何列且非字面量，则求值替换为字面量；失败原样返回。
 fn literalize(expr: Expr) -> Expr {
-    if matches!(expr, Expr::Literal { .. } | Expr::Subquery { .. })
-        || !expr.column_refs().is_empty()
+    if matches!(
+        expr,
+        Expr::Literal { .. } | Expr::Subquery { .. } | Expr::ScalarSubquery { .. }
+    ) || !expr.column_refs().is_empty()
     {
         return expr;
     }

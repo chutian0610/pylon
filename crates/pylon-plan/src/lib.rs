@@ -26,7 +26,7 @@ use pylon_table::{ScanPlan, TableError, TableFormat, normalize_projection};
 pub use logical::AggExpr;
 use logical::{LogicalPlan, subtree_has_join};
 use lower::SubqueryLogicalPlan;
-pub use pylon_expr::SharedBool;
+pub use pylon_expr::{SharedBool, SharedList, SharedScalar};
 
 /// 物理计划：一条线性 Push Pipeline。执行器（pylon-exec）直接消费。
 #[derive(Debug)]
@@ -98,8 +98,15 @@ pub struct JoinStage {
 /// 可执行 EXISTS 子计划及其共享结果。
 #[derive(Debug)]
 pub struct SubqueryPipeline {
-    pub value: SharedBool,
+    pub value: SubqueryValue,
     pub pipeline: Pipeline,
+}
+
+#[derive(Debug)]
+pub enum SubqueryValue {
+    Bool(SharedBool),
+    Scalar(SharedScalar),
+    List(SharedList),
 }
 
 /// 元数据查询计划：`SHOW TABLES` / `DESCRIBE` 直接查询 TableFormat catalog。
@@ -586,12 +593,16 @@ fn physical_join(
                 .as_ref()
                 .map_or(schema.clone(), |(_, schema)| schema.clone())
         },
-        |aggregate| aggregate.schema.clone(),
+        |aggregate| {
+            project
+                .as_ref()
+                .map_or_else(|| aggregate.schema.clone(), |(_, schema)| schema.clone())
+        },
     );
     let post_aggregate_projection = aggregate.is_some().then(|| project.clone()).flatten();
     Ok(Pipeline {
         table: source_pipeline.as_ref().map_or_else(
-            || left.table_name().unwrap_or_default().to_string(),
+            || scan_leaf(left).table_name().unwrap_or_default().to_string(),
             |_| "*cte*".to_string(),
         ),
         scan: probe_scan,
@@ -625,7 +636,11 @@ fn subquery_pipelines(
         .iter()
         .map(|subquery| {
             Ok(SubqueryPipeline {
-                value: subquery.value.clone(),
+                value: match &subquery.value {
+                    lower::SubqueryValue::Bool(value) => SubqueryValue::Bool(value.clone()),
+                    lower::SubqueryValue::Scalar(value) => SubqueryValue::Scalar(value.clone()),
+                    lower::SubqueryValue::List(value) => SubqueryValue::List(value.clone()),
+                },
                 pipeline: physical(&subquery.logical, format, &subquery.children)?,
             })
         })
@@ -854,9 +869,11 @@ fn physical_scan(
         scan,
         scan_schema,
         ops,
-        output_schema: aggregate
-            .as_ref()
-            .map_or(output_schema, |aggregate| aggregate.schema.clone()),
+        output_schema: aggregate.as_ref().map_or(output_schema, |aggregate| {
+            project
+                .as_ref()
+                .map_or_else(|| aggregate.schema.clone(), |(_, schema)| schema.clone())
+        }),
         limit,
         aggregate,
         post_aggregate_projection,
