@@ -1,0 +1,99 @@
+crates/pylon-exec/src/lib.rs
+  s_b5696480764257::t_369d8177011f01 1258-1265,1267-1273,1278-1280
+  s_b5696480764257::t_c2f468aa003081 1198,1211,1266,1590
+scripts/run_tpch_acceptance.sh
+  s_b5696480764257::t_1f8961ceca3cf3 35
+scripts/generate_tpch.py
+  s_b5696480764257::t_1cf111eb4f81b6 31,48-60
+  s_b5696480764257::t_204e21214139cc 224
+  s_b5696480764257::t_729d2e95c64a0d 225-226
+scripts/duckdb_oracle.py
+  s_b5696480764257::t_5ebe1d59080e5b 288-297,368
+  s_b5696480764257::t_d3b37ff7c0afff 10-11,13-19,23-33,46-75
+  s_b5696480764257::t_577d1bd9a1405b 298-302
+  s_b5696480764257::t_6b3bb9a9577d6b 202-287,303-328,335,338-340
+  s_d9d8e12c7ad680::t_4541d4f9656c33 76-78,341
+crates/pylon-plan/src/lib.rs
+  s_b5696480764257::t_29afd0c47eee55 499,510
+  s_b5696480764257::t_6a2dd9597b7f6d 667,709-714
+  s_b5696480764257::t_9b2ccdf2fff954 575
+  s_b5696480764257::t_e730a643213f66 529,597-627
+  s_b5696480764257::t_44134921a8952c 530
+  s_b5696480764257::t_034dd28c37f710 628-629
+scripts/test_duckdb_oracle.py
+  s_b5696480764257::t_3ad0c2e907d200 38-39
+  s_b5696480764257::t_ff134ed6ab31ed 47,55
+  s_b5696480764257::t_65f716b46c89f8 1-37,40-46,49-54,56-87
+  s_b5696480764257::t_94d13a8796369d 48
+crates/pylon-exec/tests/exec.rs
+  s_b5696480764257::t_83e679b17af8dd 913,966
+  s_b5696480764257::t_0fd686ee6c933d 964-965
+  s_b5696480764257::t_7bc43968368fa0 872-889
+  s_b5696480764257::t_de8e13a3ce7f40 735-736
+  s_b5696480764257::t_a72641caa3a678 892-912
+  s_b5696480764257::t_a5604a7a232e72 890,914-963,967-968
+  s_b5696480764257::t_fca5bffd13fdfb 891
+scripts/tpch_queries.py
+  s_b5696480764257::t_9f6ff64edbadac 308-309,341-342
+  s_b5696480764257::t_66f6401f4b931f 107
+README.md
+  s_b5696480764257::t_1f8961ceca3cf3 125,131-134
+  s_b5696480764257::t_cbfc4be258d03f 135-136
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e59205af69fb3ad18b67595505da2cde03007dde",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    },
+    "s_d9d8e12c7ad680": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26411-cf16-7de3-b8e0-7cd06208ad7f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_05a8011784526b": 3,
+    "t_0fd686ee6c933d": 3,
+    "t_1cf111eb4f81b6": 3,
+    "t_1f8961ceca3cf3": 3,
+    "t_204e21214139cc": 3,
+    "t_206c2b936de3cb": 3,
+    "t_29afd0c47eee55": 3,
+    "t_369d8177011f01": 3,
+    "t_3ad0c2e907d200": 3,
+    "t_44134921a8952c": 3,
+    "t_463c7007bff4f6": 3,
+    "t_46cb71554707f1": 3,
+    "t_4cac8414ffc065": 3,
+    "t_577d1bd9a1405b": 3,
+    "t_5ebe1d59080e5b": 3,
+    "t_65f716b46c89f8": 3,
+    "t_66f6401f4b931f": 3,
+    "t_6a2dd9597b7f6d": 3,
+    "t_6b3bb9a9577d6b": 3,
+    "t_7bc43968368fa0": 3,
+    "t_83e679b17af8dd": 3,
+    "t_94d13a8796369d": 3,
+    "t_9b2ccdf2fff954": 3,
+    "t_9f6ff64edbadac": 3,
+    "t_a5604a7a232e72": 3,
+    "t_a72641caa3a678": 3,
+    "t_c2f468aa003081": 3,
+    "t_d3b37ff7c0afff": 3,
+    "t_de8e13a3ce7f40": 3,
+    "t_e730a643213f66": 3,
+    "t_ff134ed6ab31ed": 3
+  }
+}
