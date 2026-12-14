@@ -20,6 +20,7 @@ use arrow::compute::kernels::boolean;
 use arrow::compute::kernels::cmp;
 use arrow::compute::kernels::numeric;
 use arrow::datatypes::{DataType, Schema};
+use arrow::row::{RowConverter, SortField};
 
 use crate::{BinaryOp, Expr, ExprError, Scalar};
 
@@ -210,34 +211,43 @@ fn eval_in(expr: &Expr, morsel: &RecordBatch, schema: &Schema) -> Result<ArrayRe
             value,
             negated,
         } => {
-            let left = eval_in(expr, morsel, schema)?;
+            let mut left = eval_in(expr, morsel, schema)?;
             let list = value
                 .get()
                 .ok_or_else(|| ExprError("IN subquery result was not materialized".into()))?;
+            if left.data_type() != list.data_type() {
+                left = cast(&left, list.data_type()).map_err(|error| {
+                    ExprError(format!(
+                        "IN: cannot compare {} with {}: {error}",
+                        left.data_type(),
+                        list.data_type()
+                    ))
+                })?;
+            }
+            let converter = RowConverter::new(vec![SortField::new(list.data_type().clone())])
+                .map_err(|error| ExprError(format!("IN: {error}")))?;
+            let list_rows = converter
+                .convert_columns(std::slice::from_ref(&list))
+                .map_err(|error| ExprError(format!("IN: {error}")))?;
+            let left_rows = converter
+                .convert_columns(std::slice::from_ref(&left))
+                .map_err(|error| ExprError(format!("IN: {error}")))?;
+            let mut members = std::collections::HashSet::with_capacity(list.len());
+            let mut saw_null = false;
+            for row in 0..list.len() {
+                if list.is_null(row) {
+                    saw_null = true;
+                } else {
+                    members.insert(list_rows.row(row).data().to_vec());
+                }
+            }
             let mut results = Vec::with_capacity(morsel.num_rows());
             for row in 0..morsel.num_rows() {
                 if left.is_null(row) {
                     results.push(None);
                     continue;
                 }
-                let mut saw_null = false;
-                let mut matched = false;
-                for index in 0..list.len() {
-                    if list.is_null(index) {
-                        saw_null = true;
-                        continue;
-                    }
-                    let equal = cmp::eq(&left.slice(row, 1), &list.slice(index, 1))
-                        .map_err(|error| ExprError(format!("IN: {error}")))?;
-                    let equal = equal
-                        .as_any()
-                        .downcast_ref::<BooleanArray>()
-                        .ok_or_else(|| ExprError("IN equality produced non-boolean".into()))?;
-                    if equal.value(0) {
-                        matched = true;
-                        break;
-                    }
-                }
+                let matched = members.contains(left_rows.row(row).data());
                 let result = if matched {
                     Some(true)
                 } else if saw_null {
