@@ -104,7 +104,7 @@ WHERE c_mktsegment = 'BUILDING'
   AND o_orderdate < DATE '1995-03-15'
   AND l_shipdate > DATE '1995-03-15'
 GROUP BY l_orderkey, o_orderdate, o_shippriority
-ORDER BY revenue DESC, o_orderdate
+ORDER BY revenue DESC, o_orderdate, o_shippriority, l_orderkey
 LIMIT 10
 """,
         SUPPORTED,
@@ -305,8 +305,8 @@ WHERE o_orderkey = l_orderkey
 GROUP BY l_shipmode
 ORDER BY l_shipmode
 """,
-        SUPPORTED,
-        (),
+        PARTIAL,
+        ("CASE aggregate planning",),
     ),
     13: TpcHQuery(
         "customer distribution",
@@ -338,8 +338,8 @@ WHERE l_partkey = p_partkey
   AND l_shipdate >= DATE '1995-09-01'
   AND l_shipdate < DATE '1995-10-01'
 """,
-        SUPPORTED,
-        (),
+        PARTIAL,
+        ("CASE aggregate planning",),
     ),
     15: TpcHQuery(
         "top supplier",

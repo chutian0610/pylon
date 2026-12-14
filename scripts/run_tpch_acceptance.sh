@@ -32,4 +32,5 @@ docker-compose up -d --wait
 . ./scripts/bootstrap_tpch_env.sh
 ./scripts/cargo.sh build -p pylon
 .venv/bin/python scripts/generate_tpch.py --scale-factor "$SCALE_FACTOR"
+.venv/bin/python scripts/duckdb_oracle.py --check-capabilities
 .venv/bin/python scripts/duckdb_oracle.py

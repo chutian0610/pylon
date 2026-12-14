@@ -1195,7 +1195,7 @@ impl PipelineDriver {
                 build_schema,
                 build_batches,
             )?);
-            let mut joined = self.run_stage_probe(&state, &current)?;
+            let mut joined = self.run_stage_probe(&state, current.clone())?;
             if stage.spec.kind == pylon_sql::JoinKind::Right {
                 joined.push(state.unmatched_build_output()?);
             }
@@ -1208,7 +1208,7 @@ impl PipelineDriver {
     fn run_stage_probe(
         &self,
         state: &Arc<HashJoinState>,
-        batches: &[RecordBatch],
+        batches: Vec<RecordBatch>,
     ) -> Result<Vec<RecordBatch>, ExecError> {
         let (input_tx, input_rx) = async_channel::bounded::<RecordBatch>(self.queue_depth.max(1));
         let (output_tx, output_rx) = async_channel::bounded::<RecordBatch>(self.queue_depth.max(1));
@@ -1255,19 +1255,29 @@ impl PipelineDriver {
             }
         }
         drop(output_tx);
-        for batch in batches {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            if input_tx.send_blocking(batch.clone()).is_err() {
-                break;
-            }
-        }
-        drop(input_tx);
+        let input_stop = stop.clone();
+        let input_sender = thread::Builder::new()
+            .name("pylon-join-input".into())
+            .spawn(move || {
+                for batch in batches {
+                    if input_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if input_tx.send_blocking(batch).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|err| {
+                ExecError::Internal(format!("failed to spawn join input thread: {err}"))
+            })?;
         let mut joined = Vec::new();
         while let Ok(batch) = output_rx.recv_blocking() {
             joined.push(batch);
         }
+        input_sender
+            .join()
+            .map_err(|_| ExecError::Internal("join input thread panicked".into()))?;
         for worker in workers {
             if worker.join().is_err() {
                 record_failure(
@@ -1577,7 +1587,7 @@ impl PipelineDriver {
         output_schema: SchemaRef,
     ) -> Result<Vec<RecordBatch>, ExecError> {
         let state = Arc::new(HashJoinState::new(spec, build_schema, build_batches)?);
-        let mut batches = self.run_stage_probe(&state, &probe_batches)?;
+        let mut batches = self.run_stage_probe(&state, probe_batches.clone())?;
         if spec.kind == pylon_sql::JoinKind::Right {
             batches.push(state.unmatched_build_output()?);
         }

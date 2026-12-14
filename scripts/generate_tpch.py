@@ -28,6 +28,7 @@ ORDER_LINE_STATUSES = ["O", "F"]
 PART_TYPE_BASES = ["STANDARD", "SMALL", "MEDIUM", "LARGE", "ECONOMY", "PROMO"]
 PART_TYPE_SUFFIXES = ["TIN", "NICKEL", "CHROME", "BRASS", "COPPER", "BRONZE", "STEEL", "PLATED"]
 PHONE_COUNTRIES = ["13", "17", "18", "23", "29", "30", "31"]
+TPCH_SCHEMAS: dict[str, Schema] = {}
 REGIONS = ["AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST"]
 NATIONS = [
     "ALGERIA", "ARGENTINA", "BRAZIL", "CANADA", "EGYPT",
@@ -44,11 +45,23 @@ NATION_REGIONS = [
     0, 0, 1, 2, 3,
     4, 2, 3, 3, 1,
 ]
+
+
+def build_tpch_schemas() -> dict[str, Schema]:
+    return {
+        "region": region_schema(),
+        "nation": nation_schema(),
+        "supplier": supplier_schema(),
+        "customer": customer_schema(),
+        "part": part_schema(),
+        "partsupp": partsupp_schema(),
+        "orders": orders_schema(),
+        "lineitem": lineitem_schema(),
+    }
 CONTAINERS = ["SM BOX", "MED BOX", "LG BOX", "SM CASE", "MED CASE", "LG CASE"]
 PRIORITIES = ["1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW"]
 INSTRUCTIONS = ["DELIVER IN PERSON", "COLLECT COD", "NONE", "TAKE BACK RETURN"]
 MODES = ["MAIL", "AIR", "BOAT", "FOB", "SHIP", "RAIL", "REG AIR", "TRUCK"]
-
 
 def catalog_properties() -> dict[str, str]:
     endpoint = os.environ.get("PYLON_ICEBERG_S3_ENDPOINT")
@@ -206,6 +219,9 @@ def lineitem_schema() -> Schema:
         NestedField(15, "l_shipmode", StringType(), required=True),
         NestedField(16, "l_comment", StringType(), required=True),
     )
+
+
+TPCH_SCHEMAS.update(build_tpch_schemas())
 
 
 def generate(scale_factor: int) -> dict[str, list]:

@@ -496,6 +496,7 @@ fn physical_join(
     let mut pre_aggregate_filters = Vec::new();
     let mut above_aggregate_filters = Vec::new();
     let mut post_aggregate_filter = None;
+    let mut post_aggregate_projection = None;
     let mut node = plan;
     while let Some(next) = unwrap_join_output(
         node,
@@ -506,37 +507,13 @@ fn physical_join(
         &mut pre_aggregate_filters,
         &mut above_aggregate_filters,
         &mut post_aggregate_filter,
+        &mut post_aggregate_projection,
     ) {
         node = next;
     }
     let LogicalPlan::Join { left, .. } = node else {
         return Err(PlanError::Internal("physical lowering 丢失 Join".into()));
     };
-    let mut stages = Vec::new();
-    let mut edge: &LogicalPlan = left;
-    while let LogicalPlan::Join {
-        kind,
-        probe_keys,
-        build_keys,
-        residual,
-        schema,
-        left,
-        right,
-        ..
-    } = edge
-    {
-        stages.push(join_stage(
-            *kind,
-            probe_keys,
-            build_keys,
-            residual.as_ref(),
-            schema,
-            right,
-            format,
-            &[],
-        )?);
-        edge = left;
-    }
     let LogicalPlan::Join {
         kind,
         probe_keys,
@@ -549,6 +526,8 @@ fn physical_join(
     else {
         return Err(PlanError::Internal("JOIN chain lost its root".into()));
     };
+    let mut stages = Vec::new();
+    collect_join_stages(left, format, &mut stages, &[])?;
     stages.push(join_stage(
         *kind,
         probe_keys,
@@ -593,13 +572,8 @@ fn physical_join(
                 .as_ref()
                 .map_or(schema.clone(), |(_, schema)| schema.clone())
         },
-        |aggregate| {
-            project
-                .as_ref()
-                .map_or_else(|| aggregate.schema.clone(), |(_, schema)| schema.clone())
-        },
+        |aggregate| aggregate.schema.clone(),
     );
-    let post_aggregate_projection = aggregate.is_some().then(|| project.clone()).flatten();
     Ok(Pipeline {
         table: source_pipeline.as_ref().map_or_else(
             || scan_leaf(left).table_name().unwrap_or_default().to_string(),
@@ -618,6 +592,39 @@ fn physical_join(
         source_pipeline,
         subqueries: subquery_pipelines(subqueries, format)?,
     })
+}
+
+fn collect_join_stages<'a>(
+    plan: &'a LogicalPlan,
+    format: &dyn TableFormat,
+    stages: &mut Vec<JoinStage>,
+    subqueries: &[SubqueryLogicalPlan],
+) -> Result<&'a LogicalPlan, PlanError> {
+    let LogicalPlan::Join {
+        kind,
+        probe_keys,
+        build_keys,
+        residual,
+        schema,
+        left,
+        right,
+        ..
+    } = plan
+    else {
+        return Ok(plan);
+    };
+    let leaf = collect_join_stages(left, format, stages, &[])?;
+    stages.push(join_stage(
+        *kind,
+        probe_keys,
+        build_keys,
+        residual.as_ref(),
+        schema,
+        right,
+        format,
+        subqueries,
+    )?);
+    Ok(leaf)
 }
 
 fn scan_leaf(plan: &LogicalPlan) -> &LogicalPlan {
@@ -657,6 +664,7 @@ fn unwrap_join_output<'a>(
     pre_aggregate_filters: &mut Vec<Expr>,
     above_aggregate_filters: &mut Vec<Expr>,
     post_aggregate_filter: &mut Option<Expr>,
+    post_aggregate_projection: &mut Option<(Vec<Expr>, SchemaRef)>,
 ) -> Option<&'a LogicalPlan> {
     match node {
         LogicalPlan::Limit { n, input } => {
@@ -698,7 +706,12 @@ fn unwrap_join_output<'a>(
             schema,
             input,
         } => {
-            if aggregate.is_none() {
+            if aggregate.is_some() {
+                *post_aggregate_projection = Some((
+                    exprs.iter().map(|named| named.expr.clone()).collect(),
+                    schema.clone(),
+                ));
+            } else {
                 *project = Some((
                     exprs.iter().map(|named| named.expr.clone()).collect(),
                     schema.clone(),

@@ -122,10 +122,16 @@ PYLON_ICEBERG_WAREHOUSE=<warehouse> \
 
 `.env` 中配置 `PYLON_MINIO_PASSWORD` 后，一键重建 Lakekeeper + MinIO + Postgres、
 写入确定性 SF1 形态的 8 张表，执行 Q1–Q22 DuckDB oracle，并按查询编号输出
-`pylon-supported`、`pylon-partial` 或 `pylon-unsupported` 能力分类：
+能力分类。一键验收只自动对拍 `pylon-supported` 查询：
 
 ```bash
 bash scripts/run_tpch_acceptance.sh
+```
+
+独立检查 Q1–Q22 编号、canonical 语义和 Pylon parser/plan 能力标注：
+
+```bash
+.venv/bin/python scripts/duckdb_oracle.py --check-capabilities
 ```
 
 脚本默认在结束后执行 `docker-compose down -v`。如需保留环境继续手工查询：
