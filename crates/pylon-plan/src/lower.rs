@@ -156,12 +156,26 @@ fn lower_query(
     let mut current = source;
     for join_ast in &q.joins {
         let (right_plan, right_schema) = bound_source(&join_ast.right, format, &ctes)?;
+        let left_width = current_schema.fields().len();
         let mut fields = current_schema
             .fields()
             .iter()
             .map(|field| field.as_ref().clone())
             .collect::<Vec<_>>();
         fields.extend(tagged_fields(&right_schema, &source_label(&join_ast.right)));
+        match join_ast.kind {
+            JoinKind::Left => {
+                for field in &mut fields[left_width..] {
+                    *field = field.clone().with_nullable(true);
+                }
+            }
+            JoinKind::Right => {
+                for field in &mut fields[..left_width] {
+                    *field = field.clone().with_nullable(true);
+                }
+            }
+            JoinKind::Inner => {}
+        }
         let schema = Arc::new(arrow::datatypes::Schema::new(fields));
         let on = bind_expr(&join_ast.on, &schema, format)?;
         let span = join_ast.span();

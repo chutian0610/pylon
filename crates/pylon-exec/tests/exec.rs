@@ -701,6 +701,32 @@ fn left_hash_join_preserves_rows_without_residual_match() {
 }
 
 #[test]
+fn outer_join_relaxes_nullability_of_unmatched_side() {
+    let (dir, format) = join_fixture();
+    write_language_table(dir.path()).unwrap();
+    let sql = "SELECT COUNT(r.amount) FROM join_left l \
+               LEFT JOIN language_values r ON l.k = r.id";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["count(amount)"]);
+    assert_eq!(i64s(&result, 0), [4]);
+}
+
+#[test]
+fn nested_aggregates_execute_after_outer_join() {
+    let (dir, format) = join_fixture();
+    write_language_table(dir.path()).unwrap();
+    let sql = "SELECT c_count, COUNT(*) AS custdist FROM ( \
+               SELECT l.k AS c_custkey, COUNT(r.amount) AS c_count \
+               FROM join_left l LEFT JOIN language_values r ON l.k = r.id \
+               GROUP BY l.k) c_orders \
+               GROUP BY c_count ORDER BY custdist DESC, c_count DESC";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["c_count", "custdist"]);
+    assert_eq!(i64s(&result, 0), [1, 2, 0]);
+    assert_eq!(i64s(&result, 1), [2, 1, 1]);
+}
+
+#[test]
 fn right_hash_join_matches_swapped_left_and_appends_unmatched_build_rows() {
     let (_dir, format) = join_fixture();
     let sql = "SELECT r.k, l.value FROM join_left l RIGHT JOIN join_right r \
@@ -732,6 +758,8 @@ fn chained_hash_joins_plan_and_execute_three_tables() {
                ORDER BY value, right_value";
     let pipeline = plan(sql, &format).unwrap();
     assert_eq!(pipeline.join_stages.len(), 2);
+    assert_eq!(pipeline.join_stages[0].build_table, "join_right");
+    assert_eq!(pipeline.join_stages[1].build_table, "join_third");
     let result = run(sql, &format, &PipelineDriver::default());
     assert_eq!(names(&result), ["value", "right_value", "third_value"]);
     assert_eq!(
@@ -836,6 +864,19 @@ fn in_subquery_supports_having_aggregate() {
 }
 
 #[test]
+fn in_join_subquery_applies_post_aggregate_projection() {
+    let (dir, format) = join_fixture();
+    write_language_table(dir.path()).unwrap();
+    let sql = "SELECT id FROM language_values WHERE id + 9 IN ( \
+               SELECT l.value FROM join_left l, join_right r \
+               WHERE l.k = r.k GROUP BY l.value HAVING SUM(r.right_value) > 1) \
+               ORDER BY id";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["id"]);
+    assert_eq!(i64s(&result, 0), [1, 2]);
+}
+
+#[test]
 fn comma_hash_joins_plan_and_execute_three_tables() {
     let (dir, format) = join_fixture();
     write_third_join_table(dir.path()).unwrap();
@@ -865,6 +906,114 @@ fn comma_hash_joins_plan_and_execute_three_tables() {
             vec![1000, 1000, 2000],
         ]
     );
+}
+
+#[test]
+fn nested_join_projections_preserve_outermost_shape() {
+    let (_dir, format) = join_fixture();
+    let sql = "SELECT value + right_value AS total FROM ( \
+               SELECT l.value, r.right_value FROM join_left l, join_right r \
+               WHERE l.k = r.k) x ORDER BY total";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["total"]);
+    assert_eq!(i64s(&result, 0), [110, 111, 111, 112, 220]);
+}
+
+#[test]
+fn comma_hash_joins_plan_each_edge_from_the_available_prefix() {
+    let (dir, format) = join_fixture();
+    write_third_join_table(dir.path()).unwrap();
+    let pipeline = plan(
+        "SELECT l.value, r.right_value, t.third_value \
+         FROM join_left l, join_right r, join_third t \
+         WHERE l.k = r.k AND r.k = t.third_key",
+        &format,
+    )
+    .unwrap();
+
+    let build_tables = pipeline
+        .join_stages
+        .iter()
+        .map(|stage| stage.build_table.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(build_tables, ["join_right", "join_third"]);
+}
+
+#[test]
+fn comma_hash_joins_plan_nested_edges_before_their_parents() {
+    let (dir, format) = join_fixture();
+    write_third_join_table(dir.path()).unwrap();
+    let pipeline = plan(
+        "SELECT l.value, r.right_value, t.third_value, n.value \
+         FROM join_left l, join_right r, join_third t, join_left n \
+         WHERE l.k = r.k AND r.k = t.third_key AND l.value = n.value",
+        &format,
+    )
+    .unwrap();
+
+    let build_tables = pipeline
+        .join_stages
+        .iter()
+        .map(|stage| stage.build_table.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(build_tables, ["join_right", "join_third", "join_left"]);
+}
+
+#[test]
+fn join_probe_drains_output_while_supplying_input() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir().unwrap();
+    write_join_table(
+        dir.path(),
+        "join_probe",
+        "probe_value",
+        &[Some(1), Some(1), Some(2), Some(3), None],
+        &[Some(10), Some(11), Some(20), Some(30), Some(40)],
+    )
+    .unwrap();
+    for index in 1..4 {
+        std::fs::copy(
+            dir.path().join("join_probe").join("part-00.parquet"),
+            dir.path()
+                .join("join_probe")
+                .join(format!("part-{index:02}.parquet")),
+        )?;
+    }
+    write_join_table(
+        dir.path(),
+        "join_right",
+        "right_value",
+        &[Some(1), Some(1), Some(2), None, Some(4)],
+        &[Some(100), Some(101), Some(200), Some(900), Some(400)],
+    )
+    .unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    let driver = PipelineDriver {
+        morsel_rows: 2,
+        queue_depth: 1,
+        ..PipelineDriver::default()
+    };
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog_stop = stop.clone();
+    let watchdog = std::thread::spawn(move || {
+        for _ in 0..20 {
+            if watchdog_stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("join probe did not drain output while supplying input");
+    });
+
+    let count = run(
+        "SELECT COUNT(*) FROM join_probe p JOIN join_right r ON p.k = r.k",
+        &format,
+        &driver,
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    watchdog.join().unwrap();
+    assert_eq!(count.num_rows(), 1);
+    assert!(i64s(&count, 0)[0] > 0);
+    Ok(())
 }
 
 #[test]

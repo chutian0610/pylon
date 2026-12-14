@@ -18,6 +18,7 @@ use crate::logical::{LogicalPlan, NamedExpr};
 /// 依次应用三条规则。
 pub fn optimize(plan: LogicalPlan) -> LogicalPlan {
     let plan = fold_constants(plan);
+    let plan = fuse_projections(plan);
     if crate::logical::subtree_has_join(&plan) {
         return plan;
     }
@@ -112,6 +113,176 @@ pub fn fold_constants(plan: LogicalPlan) -> LogicalPlan {
             n,
             input: Arc::new(fold_constants((*input).clone())),
         },
+    }
+}
+
+// ---- projection fusion ----
+
+/// JOIN 物理化每次只能携带一层投影，相邻 Project 必须先合成一层，避免最内层
+/// 投影覆盖外层 SELECT 形状。
+pub fn fuse_projections(plan: LogicalPlan) -> LogicalPlan {
+    match plan {
+        LogicalPlan::Scan { .. } => plan,
+        LogicalPlan::Join {
+            kind,
+            probe_keys,
+            build_keys,
+            residual,
+            schema,
+            span,
+            left,
+            right,
+        } => LogicalPlan::Join {
+            kind,
+            probe_keys,
+            build_keys,
+            residual,
+            schema,
+            span,
+            left: Arc::new(fuse_projections((*left).clone())),
+            right: Arc::new(fuse_projections((*right).clone())),
+        },
+        LogicalPlan::Filter { predicate, input } => LogicalPlan::Filter {
+            predicate,
+            input: Arc::new(fuse_projections((*input).clone())),
+        },
+        LogicalPlan::Project {
+            exprs,
+            schema,
+            input,
+        } => {
+            let input = fuse_projections((*input).clone());
+            if let LogicalPlan::Project {
+                exprs: inner_exprs,
+                input: inner_input,
+                ..
+            } = input
+            {
+                LogicalPlan::Project {
+                    exprs: exprs
+                        .into_iter()
+                        .map(|named| NamedExpr {
+                            expr: substitute_columns(&named.expr, &inner_exprs),
+                            name: named.name,
+                        })
+                        .collect(),
+                    schema,
+                    input: inner_input,
+                }
+            } else {
+                LogicalPlan::Project {
+                    exprs,
+                    schema,
+                    input: Arc::new(input),
+                }
+            }
+        }
+        LogicalPlan::Aggregate {
+            keys,
+            aggs,
+            schema,
+            span,
+            distinct,
+            input,
+        } => LogicalPlan::Aggregate {
+            keys,
+            aggs,
+            schema,
+            span,
+            distinct,
+            input: Arc::new(fuse_projections((*input).clone())),
+        },
+        LogicalPlan::Sort { keys, span, input } => LogicalPlan::Sort {
+            keys,
+            span,
+            input: Arc::new(fuse_projections((*input).clone())),
+        },
+        LogicalPlan::Limit { n, input } => LogicalPlan::Limit {
+            n,
+            input: Arc::new(fuse_projections((*input).clone())),
+        },
+    }
+}
+
+fn substitute_columns(expr: &Expr, projections: &[NamedExpr]) -> Expr {
+    match expr {
+        Expr::Column { index, .. } => projections[*index].expr.clone(),
+        Expr::Literal { .. } | Expr::Subquery { .. } => expr.clone(),
+        Expr::Cast { expr, to } => Expr::Cast {
+            expr: Box::new(substitute_columns(expr, projections)),
+            to: to.clone(),
+        },
+        Expr::Not { expr } => Expr::Not {
+            expr: Box::new(substitute_columns(expr, projections)),
+        },
+        Expr::Neg { expr, data_type } => Expr::Neg {
+            expr: Box::new(substitute_columns(expr, projections)),
+            data_type: data_type.clone(),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(substitute_columns(expr, projections)),
+            negated: *negated,
+        },
+        Expr::Binary {
+            op,
+            left,
+            right,
+            data_type,
+        } => Expr::Binary {
+            op: *op,
+            left: Box::new(substitute_columns(left, projections)),
+            right: Box::new(substitute_columns(right, projections)),
+            data_type: data_type.clone(),
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(substitute_columns(expr, projections)),
+            pattern: Box::new(substitute_columns(pattern, projections)),
+            negated: *negated,
+        },
+        Expr::Case {
+            when_thens,
+            else_expr,
+        } => Expr::Case {
+            when_thens: when_thens
+                .iter()
+                .map(|(when, then)| {
+                    (
+                        substitute_columns(when, projections),
+                        substitute_columns(then, projections),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| Box::new(substitute_columns(expr, projections))),
+        },
+        Expr::Extract {
+            unit,
+            expr,
+            data_type,
+        } => Expr::Extract {
+            unit: *unit,
+            expr: Box::new(substitute_columns(expr, projections)),
+            data_type: data_type.clone(),
+        },
+        Expr::Substr {
+            expr,
+            start,
+            length,
+            data_type,
+        } => Expr::Substr {
+            expr: Box::new(substitute_columns(expr, projections)),
+            start: Box::new(substitute_columns(start, projections)),
+            length: length
+                .as_ref()
+                .map(|expr| Box::new(substitute_columns(expr, projections))),
+            data_type: data_type.clone(),
+        },
+        Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } => expr.clone(),
     }
 }
 

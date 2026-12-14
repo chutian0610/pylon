@@ -40,6 +40,12 @@ pub struct Pipeline {
     pub limit: Option<u64>,
     /// 全局聚合 barrier：为空表示普通线性流水线。
     pub aggregate: Option<AggregateSpec>,
+    /// JOIN 子计划中的首个聚合；存在时先于 `aggregate` 物化执行。
+    pub pre_aggregate: Option<AggregateSpec>,
+    /// `pre_aggregate` 后的 HAVING。
+    pub pre_aggregate_filter: Option<Expr>,
+    /// `pre_aggregate` 后、`aggregate` 前的投影。
+    pub pre_aggregate_projection: Option<(Vec<Expr>, SchemaRef)>,
     /// 聚合 barrier 之后的最终投影；普通查询的投影仍在 `ops` 中。
     pub post_aggregate_projection: Option<(Vec<Expr>, SchemaRef)>,
     /// 聚合或投影后的 barrier 排序；`limit` 仅在排序后生效。
@@ -496,6 +502,10 @@ fn physical_join(
     let mut pre_aggregate_filters = Vec::new();
     let mut above_aggregate_filters = Vec::new();
     let mut post_aggregate_filter = None;
+    let mut pre_aggregate = None;
+    let mut pre_aggregate_filter = None;
+    let mut pre_aggregate_projection = None;
+    let mut post_aggregate_projection = None;
     let mut node = plan;
     while let Some(next) = unwrap_join_output(
         node,
@@ -506,37 +516,16 @@ fn physical_join(
         &mut pre_aggregate_filters,
         &mut above_aggregate_filters,
         &mut post_aggregate_filter,
+        &mut pre_aggregate,
+        &mut pre_aggregate_filter,
+        &mut pre_aggregate_projection,
+        &mut post_aggregate_projection,
     ) {
         node = next;
     }
     let LogicalPlan::Join { left, .. } = node else {
         return Err(PlanError::Internal("physical lowering 丢失 Join".into()));
     };
-    let mut stages = Vec::new();
-    let mut edge: &LogicalPlan = left;
-    while let LogicalPlan::Join {
-        kind,
-        probe_keys,
-        build_keys,
-        residual,
-        schema,
-        left,
-        right,
-        ..
-    } = edge
-    {
-        stages.push(join_stage(
-            *kind,
-            probe_keys,
-            build_keys,
-            residual.as_ref(),
-            schema,
-            right,
-            format,
-            &[],
-        )?);
-        edge = left;
-    }
     let LogicalPlan::Join {
         kind,
         probe_keys,
@@ -549,6 +538,8 @@ fn physical_join(
     else {
         return Err(PlanError::Internal("JOIN chain lost its root".into()));
     };
+    let mut stages = Vec::new();
+    collect_join_stages(left, format, &mut stages, &[])?;
     stages.push(join_stage(
         *kind,
         probe_keys,
@@ -578,6 +569,15 @@ fn physical_join(
     .into_iter()
     .map(|predicate| Operator::Filter { predicate })
     .collect::<Vec<_>>();
+    if aggregate.is_some()
+        && pre_aggregate.is_none()
+        && let Some((exprs, projection_schema)) = &pre_aggregate_projection
+    {
+        ops.push(Operator::Project {
+            exprs: exprs.clone(),
+            schema: projection_schema.clone(),
+        });
+    }
     if aggregate.is_none()
         && let Some((exprs, project_schema)) = &project
         && !is_identity_project(exprs, schema.fields().len())
@@ -587,19 +587,19 @@ fn physical_join(
             schema: project_schema.clone(),
         });
     }
-    let output_schema = aggregate.as_ref().map_or_else(
-        || {
-            project
-                .as_ref()
-                .map_or(schema.clone(), |(_, schema)| schema.clone())
-        },
-        |aggregate| {
-            project
-                .as_ref()
-                .map_or_else(|| aggregate.schema.clone(), |(_, schema)| schema.clone())
-        },
-    );
-    let post_aggregate_projection = aggregate.is_some().then(|| project.clone()).flatten();
+    let output_schema = match aggregate.as_ref() {
+        Some(_) => post_aggregate_projection.as_ref().map_or_else(
+            || {
+                aggregate
+                    .as_ref()
+                    .map_or_else(|| schema.clone(), |a| a.schema.clone())
+            },
+            |(_, schema)| schema.clone(),
+        ),
+        None => project
+            .as_ref()
+            .map_or(schema.clone(), |(_, schema)| schema.clone()),
+    };
     Ok(Pipeline {
         table: source_pipeline.as_ref().map_or_else(
             || scan_leaf(left).table_name().unwrap_or_default().to_string(),
@@ -611,6 +611,9 @@ fn physical_join(
         output_schema,
         limit,
         aggregate,
+        pre_aggregate,
+        pre_aggregate_filter,
+        pre_aggregate_projection,
         post_aggregate_projection,
         sort,
         join_stages: stages,
@@ -618,6 +621,39 @@ fn physical_join(
         source_pipeline,
         subqueries: subquery_pipelines(subqueries, format)?,
     })
+}
+
+fn collect_join_stages<'a>(
+    plan: &'a LogicalPlan,
+    format: &dyn TableFormat,
+    stages: &mut Vec<JoinStage>,
+    subqueries: &[SubqueryLogicalPlan],
+) -> Result<&'a LogicalPlan, PlanError> {
+    let LogicalPlan::Join {
+        kind,
+        probe_keys,
+        build_keys,
+        residual,
+        schema,
+        left,
+        right,
+        ..
+    } = plan
+    else {
+        return Ok(plan);
+    };
+    let leaf = collect_join_stages(left, format, stages, &[])?;
+    stages.push(join_stage(
+        *kind,
+        probe_keys,
+        build_keys,
+        residual.as_ref(),
+        schema,
+        right,
+        format,
+        subqueries,
+    )?);
+    Ok(leaf)
 }
 
 fn scan_leaf(plan: &LogicalPlan) -> &LogicalPlan {
@@ -657,6 +693,10 @@ fn unwrap_join_output<'a>(
     pre_aggregate_filters: &mut Vec<Expr>,
     above_aggregate_filters: &mut Vec<Expr>,
     post_aggregate_filter: &mut Option<Expr>,
+    pre_aggregate: &mut Option<AggregateSpec>,
+    pre_aggregate_filter: &mut Option<Expr>,
+    pre_aggregate_projection: &mut Option<(Vec<Expr>, SchemaRef)>,
+    post_aggregate_projection: &mut Option<(Vec<Expr>, SchemaRef)>,
 ) -> Option<&'a LogicalPlan> {
     match node {
         LogicalPlan::Limit { n, input } => {
@@ -682,15 +722,24 @@ fn unwrap_join_output<'a>(
             input,
             ..
         } => {
-            *aggregate = Some(AggregateSpec {
+            let spec = AggregateSpec {
                 keys: keys.iter().map(|key| key.expr.clone()).collect(),
                 aggs: aggs.clone(),
                 schema: schema.clone(),
-            });
-            *post_aggregate_filter = above_aggregate_filters.drain(..).reduce(|left, right| {
-                Expr::binary(pylon_expr::BinaryOp::And, left, right)
-                    .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
-            });
+            };
+            if aggregate.is_some() {
+                *pre_aggregate = Some(spec);
+                *pre_aggregate_filter = pre_aggregate_filters.drain(..).reduce(|left, right| {
+                    Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                        .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
+                });
+            } else {
+                *aggregate = Some(spec);
+                *post_aggregate_filter = above_aggregate_filters.drain(..).reduce(|left, right| {
+                    Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                        .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
+                });
+            }
             Some(input)
         }
         LogicalPlan::Project {
@@ -698,7 +747,20 @@ fn unwrap_join_output<'a>(
             schema,
             input,
         } => {
-            if aggregate.is_none() {
+            if aggregate.is_some() {
+                if pre_aggregate_projection.is_none() {
+                    *pre_aggregate_projection = Some((
+                        exprs.iter().map(|named| named.expr.clone()).collect(),
+                        schema.clone(),
+                    ));
+                }
+            } else {
+                if post_aggregate_projection.is_none() {
+                    *post_aggregate_projection = Some((
+                        exprs.iter().map(|named| named.expr.clone()).collect(),
+                        schema.clone(),
+                    ));
+                }
                 *project = Some((
                     exprs.iter().map(|named| named.expr.clone()).collect(),
                     schema.clone(),
@@ -876,6 +938,9 @@ fn physical_scan(
         }),
         limit,
         aggregate,
+        pre_aggregate: None,
+        pre_aggregate_filter: None,
+        pre_aggregate_projection: None,
         post_aggregate_projection,
         sort,
         join_stages: Vec::new(),
