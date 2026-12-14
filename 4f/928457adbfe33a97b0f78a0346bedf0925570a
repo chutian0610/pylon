@@ -1,0 +1,23 @@
+crates/pylon-expr/src/coerce.rs
+  s_b5696480764257::t_02d124fb725b5a 247-265
+  s_b5696480764257::t_c0b767ae723a32 152-158,160,162-167,169,171,176,184-189,266
+  s_b5696480764257::t_da81df95014309 159,161
+crates/pylon-plan/tests/plan.rs
+  s_b5696480764257::t_e0e0b74c87cb13 490
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4f928457adbfe33a97b0f78a0346bedf0925570a",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  }
+}
