@@ -701,6 +701,32 @@ fn left_hash_join_preserves_rows_without_residual_match() {
 }
 
 #[test]
+fn outer_join_relaxes_nullability_of_unmatched_side() {
+    let (dir, format) = join_fixture();
+    write_language_table(dir.path()).unwrap();
+    let sql = "SELECT COUNT(r.amount) FROM join_left l \
+               LEFT JOIN language_values r ON l.k = r.id";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["count(amount)"]);
+    assert_eq!(i64s(&result, 0), [4]);
+}
+
+#[test]
+fn nested_aggregates_execute_after_outer_join() {
+    let (dir, format) = join_fixture();
+    write_language_table(dir.path()).unwrap();
+    let sql = "SELECT c_count, COUNT(*) AS custdist FROM ( \
+               SELECT l.k AS c_custkey, COUNT(r.amount) AS c_count \
+               FROM join_left l LEFT JOIN language_values r ON l.k = r.id \
+               GROUP BY l.k) c_orders \
+               GROUP BY c_count ORDER BY custdist DESC, c_count DESC";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["c_count", "custdist"]);
+    assert_eq!(i64s(&result, 0), [1, 2, 0]);
+    assert_eq!(i64s(&result, 1), [2, 1, 1]);
+}
+
+#[test]
 fn right_hash_join_matches_swapped_left_and_appends_unmatched_build_rows() {
     let (_dir, format) = join_fixture();
     let sql = "SELECT r.k, l.value FROM join_left l RIGHT JOIN join_right r \
@@ -838,6 +864,19 @@ fn in_subquery_supports_having_aggregate() {
 }
 
 #[test]
+fn in_join_subquery_applies_post_aggregate_projection() {
+    let (dir, format) = join_fixture();
+    write_language_table(dir.path()).unwrap();
+    let sql = "SELECT id FROM language_values WHERE id + 9 IN ( \
+               SELECT l.value FROM join_left l, join_right r \
+               WHERE l.k = r.k GROUP BY l.value HAVING SUM(r.right_value) > 1) \
+               ORDER BY id";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["id"]);
+    assert_eq!(i64s(&result, 0), [1, 2]);
+}
+
+#[test]
 fn comma_hash_joins_plan_and_execute_three_tables() {
     let (dir, format) = join_fixture();
     write_third_join_table(dir.path()).unwrap();
@@ -867,6 +906,17 @@ fn comma_hash_joins_plan_and_execute_three_tables() {
             vec![1000, 1000, 2000],
         ]
     );
+}
+
+#[test]
+fn nested_join_projections_preserve_outermost_shape() {
+    let (_dir, format) = join_fixture();
+    let sql = "SELECT value + right_value AS total FROM ( \
+               SELECT l.value, r.right_value FROM join_left l, join_right r \
+               WHERE l.k = r.k) x ORDER BY total";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["total"]);
+    assert_eq!(i64s(&result, 0), [110, 111, 111, 112, 220]);
 }
 
 #[test]

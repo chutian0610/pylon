@@ -109,6 +109,7 @@ impl State {
             aggregate: pipeline
                 .aggregate
                 .as_ref()
+                .filter(|_| pipeline.pre_aggregate.is_none())
                 .map(|spec| Arc::new(HashAggregateState::new(spec))),
             join,
         }
@@ -1363,6 +1364,83 @@ impl PipelineDriver {
             return Err(err);
         }
         let mut output = sink.take_morsels();
+        if pipeline.pre_aggregate.is_some() {
+            if let Some(spec) = &pipeline.pre_aggregate {
+                let state = HashAggregateState::new(spec);
+                for batch in &output {
+                    state.update(batch)?;
+                }
+                output = state.finalize()?;
+            }
+            if let Some(predicate) = &pipeline.pre_aggregate_filter {
+                output = output
+                    .into_iter()
+                    .map(|batch| {
+                        pipeline::eval(
+                            &Operator::Filter {
+                                predicate: predicate.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            if let Some((exprs, schema)) = &pipeline.pre_aggregate_projection {
+                output = output
+                    .into_iter()
+                    .map(|batch| {
+                        pipeline::eval(
+                            &Operator::Project {
+                                exprs: exprs.clone(),
+                                schema: schema.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            if let Some(spec) = &pipeline.aggregate {
+                let state = HashAggregateState::new(spec);
+                for batch in &output {
+                    state.update(batch)?;
+                }
+                output = state.finalize()?;
+            }
+            if let Some(predicate) = &pipeline.post_aggregate_filter {
+                output = output
+                    .into_iter()
+                    .map(|batch| {
+                        pipeline::eval(
+                            &Operator::Filter {
+                                predicate: predicate.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
+                output = output
+                    .into_iter()
+                    .map(|batch| {
+                        pipeline::eval(
+                            &Operator::Project {
+                                exprs: exprs.clone(),
+                                schema: schema.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            if let Some(sort) = &pipeline.sort {
+                output = sort_morsels(output, sort, pipeline.output_schema.clone())?;
+            }
+            if let Some(limit) = pipeline.limit {
+                output = truncate_batches(output, limit);
+            }
+            return Ok(output);
+        }
         if let Some(aggregate) = state.take_aggregate() {
             output = aggregate.finalize()?;
             if let Some(predicate) = &pipeline.post_aggregate_filter {
