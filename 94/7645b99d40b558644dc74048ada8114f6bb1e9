@@ -1,0 +1,24 @@
+scripts/tpch_queries.py
+  s_b5696480764257::t_82fbf30e50f9b0 90,130,364,402,488,519,546
+scripts/test_duckdb_oracle.py
+  s_b5696480764257::t_82fbf30e50f9b0 20-26,90-111
+  s_b5696480764257::t_990a2e12537439 112
+scripts/duckdb_oracle.py
+  s_b5696480764257::t_82fbf30e50f9b0 288-293,296-297
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "947645b99d40b558644dc74048ada8114f6bb1e9",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  }
+}
