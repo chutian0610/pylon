@@ -285,20 +285,16 @@ def capability_metadata_errors(
 
         expected = queries[number].pylon_capability
         actual = probe.actual_capability
-        if expected == SUPPORTED and actual != SUPPORTED:
+        conservative_partial = (
+            expected == PARTIAL
+            and actual == SUPPORTED
+            and bool(queries[number].unsupported_features)
+        )
+        if expected != actual and not conservative_partial:
             errors.append(
                 f"Q{number}: metadata={expected} actual={actual}; "
-                "SUPPORTED must parse and plan"
-            )
-        elif expected == PARTIAL and actual == UNSUPPORTED:
-            errors.append(
-                f"Q{number}: metadata={expected} actual={actual}; "
-                "PARTIAL must at least parse"
-            )
-        elif expected == UNSUPPORTED and actual == SUPPORTED:
-            errors.append(
-                f"Q{number}: metadata={expected} actual={actual}; "
-                "fully planned queries must not be marked UNSUPPORTED"
+                "capability metadata must match the parser/plan probe "
+                "(PARTIAL may stay conservative when runtime limitations are declared)"
             )
     return errors
 

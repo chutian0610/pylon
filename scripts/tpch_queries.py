@@ -87,7 +87,7 @@ WHERE p_partkey = ps_partkey
 ORDER BY s_acctbal DESC, n_name, s_name, p_partkey
 LIMIT 100
 """,
-        UNSUPPORTED,
+        PARTIAL,
         ("scalar subquery",),
     ),
     3: TpcHQuery(
@@ -127,7 +127,7 @@ WHERE o_orderdate >= DATE '1993-07-01'
 GROUP BY o_orderpriority
 ORDER BY o_orderpriority
 """,
-        UNSUPPORTED,
+        PARTIAL,
         ("correlated EXISTS",),
     ),
     5: TpcHQuery(
@@ -361,7 +361,7 @@ WHERE s_suppkey = supplier_no
   )
 ORDER BY s_suppkey
 """,
-        UNSUPPORTED,
+        PARTIAL,
         ("scalar subquery over a CTE",),
     ),
     16: TpcHQuery(
@@ -399,7 +399,7 @@ WHERE p_partkey = l_partkey
       WHERE l_partkey = p_partkey
   )
 """,
-        UNSUPPORTED,
+        PARTIAL,
         ("scalar subquery",),
     ),
     18: TpcHQuery(
@@ -485,7 +485,7 @@ WHERE s_nationkey = n_nationkey
   )
 ORDER BY s_name
 """,
-        UNSUPPORTED,
+        PARTIAL,
         ("correlated scalar subquery", "nested subquery in IN"),
     ),
     21: TpcHQuery(
@@ -516,7 +516,7 @@ GROUP BY s_name
 ORDER BY numwait DESC, s_name
 LIMIT 100
 """,
-        UNSUPPORTED,
+        PARTIAL,
         ("correlated EXISTS",),
     ),
     22: TpcHQuery(
@@ -543,7 +543,7 @@ FROM (
 GROUP BY cntrycode
 ORDER BY cntrycode
 """,
-        UNSUPPORTED,
+        PARTIAL,
         ("correlated scalar subquery", "correlated EXISTS"),
     ),
 }

@@ -17,8 +17,13 @@ from duckdb_oracle import (
 from tpch_queries import PARTIAL, SUPPORTED, UNSUPPORTED, QUERIES, TpcHQuery
 
 
-def query(number: int, sql: str, capability=SUPPORTED) -> TpcHQuery:
-    return TpcHQuery(f"Q{number}", sql, capability, ())
+def query(
+    number: int,
+    sql: str,
+    capability=SUPPORTED,
+    unsupported_features: tuple[str, ...] = (),
+) -> TpcHQuery:
+    return TpcHQuery(f"Q{number}", sql, capability, unsupported_features)
 
 
 def all_queries(**overrides: TpcHQuery) -> dict[int, TpcHQuery]:
@@ -81,6 +86,29 @@ class CapabilityMetadataTests(unittest.TestCase):
         self.assertIn("Q1: metadata=pylon-supported actual=pylon-partial", errors[0])
         self.assertIn("Q2: metadata=pylon-unsupported actual=pylon-supported", errors[1])
         self.assertIn("Q3: metadata=pylon-partial actual=pylon-unsupported", errors[2])
+
+    def test_conservative_partial_requires_declared_runtime_limit(self) -> None:
+        probes = {
+            2: PylonLanguageResult(parse_ok=True, explain_ok=False),
+            16: PylonLanguageResult(parse_ok=True, explain_ok=True),
+            17: PylonLanguageResult(parse_ok=True, explain_ok=False),
+        }
+        queries = {
+            2: query(2, "SELECT 2", UNSUPPORTED),
+            16: query(
+                16,
+                "SELECT 16",
+                PARTIAL,
+                ("distributed COUNT(DISTINCT)",),
+            ),
+            17: query(17, "SELECT 17", PARTIAL),
+        }
+
+        errors = capability_metadata_errors(queries, probes.get)
+
+        self.assertEqual(errors, ["Q2: metadata=pylon-unsupported actual=pylon-partial; "
+                                  "capability metadata must match the parser/plan probe "
+                                  "(PARTIAL may stay conservative when runtime limitations are declared)"])
 
 
 if __name__ == "__main__":
