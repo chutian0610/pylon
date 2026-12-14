@@ -88,7 +88,7 @@ ORDER BY s_acctbal DESC, n_name, s_name, p_partkey
 LIMIT 100
 """,
         UNSUPPORTED,
-        ("comma JOIN", "scalar subquery"),
+        ("scalar subquery",),
     ),
     3: TpcHQuery(
         "shipping priority",
@@ -107,8 +107,8 @@ GROUP BY l_orderkey, o_orderdate, o_shippriority
 ORDER BY revenue DESC, o_orderdate
 LIMIT 10
 """,
-        PARTIAL,
-        ("column aliases", "comma JOIN"),
+        SUPPORTED,
+        (),
     ),
     4: TpcHQuery(
         "order priority checking",
@@ -128,7 +128,7 @@ GROUP BY o_orderpriority
 ORDER BY o_orderpriority
 """,
         UNSUPPORTED,
-        ("column aliases", "correlated EXISTS"),
+        ("correlated EXISTS",),
     ),
     5: TpcHQuery(
         "local supplier volume",
@@ -148,8 +148,8 @@ WHERE c_custkey = o_custkey
 GROUP BY n_name
 ORDER BY revenue DESC
 """,
-        PARTIAL,
-        ("column aliases", "comma JOIN"),
+        SUPPORTED,
+        (),
     ),
     6: TpcHQuery(
         "forecasting revenue change",
@@ -188,8 +188,8 @@ FROM (
 GROUP BY supp_nation, cust_nation, l_year
 ORDER BY supp_nation, cust_nation, l_year
 """,
-        UNSUPPORTED,
-        ("column aliases", "comma JOIN", "FROM subquery", "EXTRACT"),
+        SUPPORTED,
+        (),
     ),
     8: TpcHQuery(
         "national market share",
@@ -216,8 +216,8 @@ FROM (
 GROUP BY o_year
 ORDER BY o_year
 """,
-        UNSUPPORTED,
-        ("column aliases", "comma JOIN", "FROM subquery", "EXTRACT"),
+        PARTIAL,
+        ("comma JOIN graph",),
     ),
     9: TpcHQuery(
         "product type profit measure",
@@ -240,8 +240,8 @@ FROM (
 GROUP BY nation, o_year
 ORDER BY nation, o_year DESC
 """,
-        UNSUPPORTED,
-        ("column aliases", "comma JOIN", "FROM subquery", "EXTRACT"),
+        PARTIAL,
+        ("comma JOIN graph",),
     ),
     10: TpcHQuery(
         "returned item reporting",
@@ -260,8 +260,8 @@ GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment
 ORDER BY revenue DESC
 LIMIT 20
 """,
-        PARTIAL,
-        ("column aliases", "comma JOIN"),
+        SUPPORTED,
+        (),
     ),
     11: TpcHQuery(
         "important stock identification",
@@ -282,8 +282,8 @@ HAVING SUM(ps_supplycost * ps_availqty) > (
 )
 ORDER BY value DESC
 """,
-        UNSUPPORTED,
-        ("column aliases", "comma JOIN", "scalar subquery"),
+        SUPPORTED,
+        (),
     ),
     12: TpcHQuery(
         "shipping modes and order priority",
@@ -305,8 +305,8 @@ WHERE o_orderkey = l_orderkey
 GROUP BY l_shipmode
 ORDER BY l_shipmode
 """,
-        PARTIAL,
-        ("column aliases", "comma JOIN"),
+        SUPPORTED,
+        (),
     ),
     13: TpcHQuery(
         "customer distribution",
@@ -323,8 +323,8 @@ FROM (
 GROUP BY c_count
 ORDER BY custdist DESC, c_count DESC
 """,
-        UNSUPPORTED,
-        ("column aliases",),
+        SUPPORTED,
+        (),
     ),
     14: TpcHQuery(
         "promotion effect",
@@ -338,8 +338,8 @@ WHERE l_partkey = p_partkey
   AND l_shipdate >= DATE '1995-09-01'
   AND l_shipdate < DATE '1995-10-01'
 """,
-        PARTIAL,
-        ("column aliases", "comma JOIN"),
+        SUPPORTED,
+        (),
     ),
     15: TpcHQuery(
         "top supplier",
@@ -362,7 +362,7 @@ WHERE s_suppkey = supplier_no
 ORDER BY s_suppkey
 """,
         UNSUPPORTED,
-        ("column aliases", "comma JOIN", "scalar subquery over a CTE"),
+        ("scalar subquery over a CTE",),
     ),
     16: TpcHQuery(
         "parts/supplier relationship",
@@ -382,8 +382,8 @@ WHERE p_partkey = ps_partkey
 GROUP BY p_brand, p_type, p_size
 ORDER BY supplier_cnt DESC, p_brand, p_type, p_size
 """,
-        UNSUPPORTED,
-        ("column aliases", "comma JOIN", "COUNT(DISTINCT)", "subquery in NOT IN"),
+        PARTIAL,
+        ("distributed COUNT(DISTINCT)",),
     ),
     17: TpcHQuery(
         "small-quantity-order revenue",
@@ -400,7 +400,7 @@ WHERE p_partkey = l_partkey
   )
 """,
         UNSUPPORTED,
-        ("column aliases", "comma JOIN", "scalar subquery"),
+        ("scalar subquery",),
     ),
     18: TpcHQuery(
         "large volume customer",
@@ -422,8 +422,8 @@ HAVING SUM(l_quantity) > 312
 ORDER BY o_totalprice DESC, o_orderdate
 LIMIT 100
 """,
-        UNSUPPORTED,
-        ("column aliases", "comma JOIN", "subquery in IN"),
+        SUPPORTED,
+        (),
     ),
     19: TpcHQuery(
         "discounted revenue",
@@ -457,7 +457,7 @@ WHERE (
   )
 """,
         PARTIAL,
-        ("column aliases", "comma JOIN"),
+        ("OR join predicate",),
     ),
     20: TpcHQuery(
         "potential part promotion",
@@ -486,7 +486,7 @@ WHERE s_nationkey = n_nationkey
 ORDER BY s_name
 """,
         UNSUPPORTED,
-        ("column aliases", "comma JOIN", "correlated scalar subquery", "nested subquery in IN"),
+        ("correlated scalar subquery", "nested subquery in IN"),
     ),
     21: TpcHQuery(
         "identifying supplier problems",
@@ -517,7 +517,7 @@ ORDER BY numwait DESC, s_name
 LIMIT 100
 """,
         UNSUPPORTED,
-        ("column aliases", "comma JOIN", "correlated EXISTS"),
+        ("correlated EXISTS",),
     ),
     22: TpcHQuery(
         "global sales opportunity",
@@ -544,7 +544,7 @@ GROUP BY cntrycode
 ORDER BY cntrycode
 """,
         UNSUPPORTED,
-        ("column aliases", "FROM subquery", "SUBSTR", "correlated scalar subquery", "correlated EXISTS"),
+        ("correlated scalar subquery", "correlated EXISTS"),
     ),
 }
 

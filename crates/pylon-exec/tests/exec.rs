@@ -755,6 +755,119 @@ fn chained_hash_joins_plan_and_execute_three_tables() {
 }
 
 #[test]
+fn extract_substr_and_count_distinct_execute() {
+    let (_dir, format) = language_fixture();
+    let sql = "SELECT EXTRACT(YEAR FROM DATE '2024-02-29') AS year, \
+               SUBSTR(name, 1, 2) AS prefix FROM language_values \
+               WHERE name IS NOT NULL ORDER BY prefix LIMIT 3";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["year", "prefix"]);
+    let columns = result.columns();
+    let years = columns[0].as_any().downcast_ref::<Int64Array>().unwrap();
+    let prefixes = columns[1].as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(
+        (0..result.num_rows())
+            .map(|row| (years.value(row), prefixes.value(row).to_string(),))
+            .collect::<Vec<_>>(),
+        vec![
+            (2024, "al".to_string()),
+            (2024, "be".to_string()),
+            (2024, "ga".to_string())
+        ]
+    );
+
+    let sql = "SELECT COUNT(DISTINCT amount) FROM language_values";
+    let result = run(sql, &format, &PipelineDriver::default());
+    let counts = result
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(counts.value(0), 3);
+}
+
+#[test]
+fn scalar_and_in_subqueries_execute() {
+    let (_dir, format) = language_fixture();
+    let sql = "SELECT id - (SELECT MIN(id) FROM language_values) AS offset \
+               FROM language_values ORDER BY offset LIMIT 3";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["offset"]);
+    assert_eq!(i64s(&result, 0), [0, 1, 2]);
+
+    let sql = "SELECT id FROM language_values \
+               WHERE id IN (SELECT amount FROM language_values) \
+               ORDER BY id LIMIT 3";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(i64s(&result, 0), [1, 2, 3]);
+
+    let sql = "SELECT COUNT(*) FROM language_values \
+               WHERE id NOT IN (SELECT amount FROM language_values WHERE amount IS NOT NULL)";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(i64s(&result, 0), [1]);
+}
+
+#[test]
+fn scalar_subquery_rejects_multiple_rows() {
+    let (_dir, format) = language_fixture();
+    let pipeline = plan(
+        "SELECT (SELECT id FROM language_values) AS value FROM language_values",
+        &format,
+    )
+    .unwrap();
+    let error = PipelineDriver::default().run(&pipeline).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ExecError::Operator(message) if message == "scalar subquery returned more than one row"
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn in_subquery_supports_having_aggregate() {
+    let (_dir, format) = language_fixture();
+    let sql = "SELECT id FROM language_values WHERE id IN ( \
+               SELECT id FROM language_values GROUP BY id HAVING SUM(amount) > 1) \
+               ORDER BY id";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(i64s(&result, 0), [2, 3, 4]);
+}
+
+#[test]
+fn comma_hash_joins_plan_and_execute_three_tables() {
+    let (dir, format) = join_fixture();
+    write_third_join_table(dir.path()).unwrap();
+    let sql = "SELECT l.value, r.right_value, t.third_value \
+               FROM join_left l, join_right r, join_third t \
+               WHERE l.k = r.k AND l.value = t.third_key \
+               ORDER BY value, right_value";
+    let pipeline = plan(sql, &format).unwrap();
+    assert_eq!(pipeline.join_stages.len(), 2);
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["value", "right_value", "third_value"]);
+    assert_eq!(
+        result
+            .columns()
+            .iter()
+            .map(|column| column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .map(|value| value.unwrap())
+                .collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        vec![
+            vec![10, 10, 20],
+            vec![100, 101, 200],
+            vec![1000, 1000, 2000],
+        ]
+    );
+}
+
+#[test]
 fn right_join_semantics_equal_swapped_left_join() {
     let (_dir, format) = join_fixture();
     let right = run(

@@ -1,3 +1,5 @@
 /target
 .cargo-home/
 .env
+paseo.json
+__pycache__/

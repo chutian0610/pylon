@@ -38,7 +38,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::datatypes::{DataType, Schema};
 use arrow::row::{RowConverter, SortField};
 use async_channel::Receiver;
-use pylon_expr::{BinaryOp, Expr};
+use pylon_expr::{BinaryOp, Expr, Scalar, scalar_at};
 use pylon_plan::{AggExpr, JoinSpec, Operator, Pipeline};
 use pylon_sql::{AggFunc, Direction};
 
@@ -488,6 +488,7 @@ impl Value {
 
 #[derive(Debug, Clone, Default)]
 struct AggValue {
+    distinct: Option<std::collections::HashSet<Vec<u8>>>,
     count: i64,
     avg_decimal_count: i64,
     sum_i64: i64,
@@ -550,7 +551,16 @@ fn build_aggregate_arrays(
 fn build_aggregate_array(agg: &AggExpr, values: &[&AggValue]) -> Result<ArrayRef, ExecError> {
     match agg.func {
         AggFunc::Count => Ok(Arc::new(arrow::array::Int64Array::from(
-            values.iter().map(|value| value.count).collect::<Vec<_>>(),
+            values
+                .iter()
+                .map(|value| {
+                    value
+                        .distinct
+                        .as_ref()
+                        .map_or(value.count as usize, std::collections::HashSet::len)
+                        as i64
+                })
+                .collect::<Vec<_>>(),
         ))),
         AggFunc::Sum => match &agg.data_type {
             arrow::datatypes::DataType::Int64 => Ok(Arc::new(arrow::array::Int64Array::from(
@@ -836,6 +846,29 @@ impl HashAggregateState {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| ExecError::Operator(format!("Aggregate arg: {err}")))?;
+        let distinct_rows = self
+            .spec
+            .aggs
+            .iter()
+            .enumerate()
+            .map(
+                |(agg_index, agg)| -> Result<Option<arrow::row::Rows>, ExecError> {
+                    if !agg.distinct {
+                        return Ok(None);
+                    }
+                    let Some(array) = arg_arrays[agg_index].as_ref() else {
+                        return Ok(None);
+                    };
+                    let converter =
+                        RowConverter::new(vec![SortField::new(self.arg_types[agg_index].clone())])
+                            .map_err(|err| ExecError::Operator(format!("Aggregate arg: {err}")))?;
+                    converter
+                        .convert_columns(std::slice::from_ref(array))
+                        .map_err(|err| ExecError::Operator(format!("Aggregate arg: {err}")))
+                        .map(Some)
+                },
+            )
+            .collect::<Result<Vec<_>, _>>()?;
         let converter = RowConverter::new(
             self.spec
                 .keys
@@ -873,7 +906,17 @@ impl HashAggregateState {
                     AggFunc::Count => {
                         if let Some(array) = &arg_arrays[agg_index] {
                             if !array.is_null(row) {
-                                state.count += 1;
+                                if agg.distinct {
+                                    let rows = distinct_rows[agg_index]
+                                        .as_ref()
+                                        .expect("distinct aggregate rows");
+                                    state
+                                        .distinct
+                                        .get_or_insert_default()
+                                        .insert(rows.row(row).data().to_vec());
+                                } else {
+                                    state.count += 1;
+                                }
                             }
                         } else {
                             state.count += 1;
@@ -1082,10 +1125,40 @@ impl PipelineDriver {
     #[allow(clippy::result_large_err)]
     fn materialize_subqueries(&self, pipeline: &Pipeline) -> Result<(), ExecError> {
         for subquery in &pipeline.subqueries {
-            let batches = self.run(&subquery.pipeline)?;
-            subquery
-                .value
-                .set(batches.iter().any(|batch| batch.num_rows() > 0));
+            match &subquery.value {
+                pylon_plan::SubqueryValue::Bool(value) => {
+                    let batches = self.run(&subquery.pipeline)?;
+                    value.set(batches.iter().any(|batch| batch.num_rows() > 0));
+                }
+                pylon_plan::SubqueryValue::Scalar(value) => {
+                    let batches = self.run(&subquery.pipeline)?;
+                    let schema = subquery.pipeline.output_schema.clone();
+                    let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                    if row_count > 1 {
+                        return Err(ExecError::Operator(
+                            "scalar subquery returned more than one row".to_string(),
+                        ));
+                    }
+                    let scalar = batches
+                        .iter()
+                        .find(|batch| batch.num_rows() > 0)
+                        .map(|batch| scalar_at(batch.column(0).as_ref(), 0))
+                        .unwrap_or_else(|| Scalar::Null(schema.field(0).data_type().clone()));
+                    value.set(Some(scalar));
+                }
+                pylon_plan::SubqueryValue::List(value) => {
+                    let batches = self.run(&subquery.pipeline)?;
+                    let schema = subquery.pipeline.output_schema.clone();
+                    if batches.is_empty() {
+                        value.set(arrow::array::new_null_array(schema.field(0).data_type(), 0));
+                    } else {
+                        let list = concat_batches(&schema, &batches).map_err(|error| {
+                            ExecError::Operator(format!("IN subquery: {error}"))
+                        })?;
+                        value.set(list.column(0).clone());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1524,6 +1597,19 @@ impl PipelineDriver {
             })
             .collect()
     }
+
+    /// Execute post-join operators over an already-materialized join stream.
+    ///
+    /// The distributed coordinator uses this after each join edge has been
+    /// exchanged and merged across workers.
+    #[allow(clippy::result_large_err)]
+    pub fn run_prebuilt_post_join(
+        &self,
+        pipeline: &Pipeline,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Vec<RecordBatch>, ExecError> {
+        self.finish_join_batches(pipeline, batches)
+    }
 }
 
 /// 计算线程主循环：认领 Morsel → 依次过算子 → 推入 Sink。全程同步，无 await。
@@ -1652,24 +1738,28 @@ pub fn partial_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> pylon_plan::A
             AggFunc::Count => aggs.push(AggExpr {
                 func: AggFunc::Count,
                 arg: None,
+                distinct: false,
                 name: PARTIAL_COUNT_COLUMN.to_string(),
                 data_type: DataType::Int64,
             }),
             AggFunc::Sum => aggs.push(AggExpr {
                 func: AggFunc::Sum,
                 arg: agg.arg.clone(),
+                distinct: false,
                 name: PARTIAL_SUM_COLUMN.to_string(),
                 data_type: agg.data_type.clone(),
             }),
             AggFunc::Min => aggs.push(AggExpr {
                 func: AggFunc::Min,
                 arg: agg.arg.clone(),
+                distinct: false,
                 name: PARTIAL_MIN_COLUMN.to_string(),
                 data_type: agg.data_type.clone(),
             }),
             AggFunc::Max => aggs.push(AggExpr {
                 func: AggFunc::Max,
                 arg: agg.arg.clone(),
+                distinct: false,
                 name: PARTIAL_MAX_COLUMN.to_string(),
                 data_type: agg.data_type.clone(),
             }),
@@ -1677,12 +1767,14 @@ pub fn partial_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> pylon_plan::A
                 aggs.push(AggExpr {
                     func: AggFunc::Sum,
                     arg: agg.arg.clone(),
+                    distinct: false,
                     name: PARTIAL_AVG_SUM_COLUMN.to_string(),
                     data_type: avg_sum_type(agg),
                 });
                 aggs.push(AggExpr {
                     func: AggFunc::Count,
                     arg: agg.arg.clone(),
+                    distinct: false,
                     name: PARTIAL_AVG_COUNT_COLUMN.to_string(),
                     data_type: DataType::Int64,
                 });
@@ -1765,6 +1857,7 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                 merge_aggs.push(AggExpr {
                     func: AggFunc::Sum,
                     arg: Some(Expr::column(column, PARTIAL_COUNT_COLUMN, DataType::Int64)),
+                    distinct: false,
                     name: agg.name.clone(),
                     data_type: DataType::Int64,
                 });
@@ -1778,6 +1871,7 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                         PARTIAL_SUM_COLUMN,
                         agg.data_type.clone(),
                     )),
+                    distinct: false,
                     name: agg.name.clone(),
                     data_type: agg.data_type.clone(),
                 });
@@ -1791,6 +1885,7 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                         PARTIAL_MIN_COLUMN,
                         agg.data_type.clone(),
                     )),
+                    distinct: false,
                     name: agg.name.clone(),
                     data_type: agg.data_type.clone(),
                 });
@@ -1804,6 +1899,7 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                         PARTIAL_MAX_COLUMN,
                         agg.data_type.clone(),
                     )),
+                    distinct: false,
                     name: agg.name.clone(),
                     data_type: agg.data_type.clone(),
                 });
@@ -1817,6 +1913,7 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                         PARTIAL_AVG_SUM_COLUMN,
                         avg_sum_type(agg),
                     )),
+                    distinct: false,
                     name: format!("{PARTIAL_AVG_SUM_COLUMN}_merged"),
                     data_type: avg_sum_type(agg),
                 });
@@ -1827,6 +1924,7 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                         PARTIAL_AVG_COUNT_COLUMN,
                         DataType::Int64,
                     )),
+                    distinct: false,
                     name: format!("{PARTIAL_AVG_COUNT_COLUMN}_merged"),
                     data_type: DataType::Int64,
                 });

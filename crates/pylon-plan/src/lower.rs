@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use pylon_expr::{
-    Expr, IntervalUnit, Scalar, SharedBool, parse_interval, parse_number, ymd_to_date32,
+    Expr, IntervalUnit, Scalar, SharedBool, SharedList, SharedScalar, parse_interval, parse_number,
+    ymd_to_date32,
 };
 use pylon_sql::{AggFunc, Expr as Ast, Ident, JoinKind, Query, SelectItem, Span, UnaryOp};
 use pylon_table::{TableError, TableFormat};
@@ -22,9 +23,15 @@ pub(crate) struct BoundLogicalPlan {
 }
 
 pub(crate) struct SubqueryLogicalPlan {
-    pub(crate) value: SharedBool,
+    pub(crate) value: SubqueryValue,
     pub(crate) logical: LogicalPlan,
     pub(crate) children: Vec<SubqueryLogicalPlan>,
+}
+
+pub(crate) enum SubqueryValue {
+    Bool(SharedBool),
+    Scalar(SharedScalar),
+    List(SharedList),
 }
 
 thread_local! {
@@ -52,18 +59,62 @@ fn take_subquery_plans() -> Vec<SubqueryLogicalPlan> {
     SUBQUERY_PLANS.with_borrow_mut(std::mem::take)
 }
 
-fn lower_subquery(query: &Query, format: &dyn TableFormat) -> Result<SharedBool, PlanError> {
+fn lower_exists_subquery(query: &Query, format: &dyn TableFormat) -> Result<SharedBool, PlanError> {
     let value = SharedBool::new(false);
     let logical = lower_query(query, format, BTreeMap::new())?;
     let children = take_subquery_plans();
-    let returned_value = value.clone();
     let plan = SubqueryLogicalPlan {
-        value,
+        value: SubqueryValue::Bool(value.clone()),
         logical,
         children,
     };
     SUBQUERY_PLANS.with_borrow_mut(|plans| plans.push(plan));
-    Ok(returned_value)
+    Ok(value)
+}
+
+fn lower_scalar_subquery(
+    query: &Query,
+    format: &dyn TableFormat,
+) -> Result<(SharedScalar, DataType), PlanError> {
+    let logical = lower_query(query, format, BTreeMap::new())?;
+    let schema = logical.schema();
+    if schema.fields().len() != 1 {
+        return Err(PlanError::Bind {
+            span: query.span(),
+            message: "scalar subquery must return exactly one column".into(),
+        });
+    }
+    let value = SharedScalar::new(None);
+    let children = take_subquery_plans();
+    SUBQUERY_PLANS.with_borrow_mut(|plans| {
+        plans.push(SubqueryLogicalPlan {
+            value: SubqueryValue::Scalar(value.clone()),
+            logical,
+            children,
+        })
+    });
+    Ok((value, schema.field(0).data_type().clone()))
+}
+
+fn lower_in_subquery(query: &Query, format: &dyn TableFormat) -> Result<SharedList, PlanError> {
+    let logical = lower_query(query, format, BTreeMap::new())?;
+    let schema = logical.schema();
+    if schema.fields().len() != 1 {
+        return Err(PlanError::Bind {
+            span: query.span(),
+            message: "IN subquery must return exactly one column".into(),
+        });
+    }
+    let value = SharedList::new(None);
+    let children = take_subquery_plans();
+    SUBQUERY_PLANS.with_borrow_mut(|plans| {
+        plans.push(SubqueryLogicalPlan {
+            value: SubqueryValue::List(value.clone()),
+            logical,
+            children,
+        })
+    });
+    Ok(value)
 }
 
 fn bound_table(
@@ -127,6 +178,106 @@ fn lower_query(
             right: Arc::new(right_plan),
         };
         current_schema = schema;
+    }
+    if !q.comma_joins.is_empty() {
+        let mut all_fields = current_schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        let mut comma_sources = Vec::with_capacity(q.comma_joins.len());
+        for table in &q.comma_joins {
+            let (plan, schema) = bound_source(table, format, &ctes)?;
+            all_fields.extend(tagged_fields(&schema, &source_label(table)));
+            comma_sources.push((plan, schema));
+        }
+        let all_schema = Arc::new(Schema::new(all_fields));
+        let predicates = q
+            .selection
+            .as_ref()
+            .map(|selection| {
+                bind_expr(selection, &all_schema, format).map(|predicate| {
+                    let mut conjuncts = Vec::new();
+                    split_conjuncts(predicate, &mut conjuncts);
+                    conjuncts
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let mut sources: Vec<String> = Vec::new();
+        for field in current_schema.fields() {
+            let source = field_source(field).to_string();
+            if !sources
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&source))
+            {
+                sources.push(source);
+            }
+        }
+        for (table, (right_plan, right_schema)) in q.comma_joins.iter().zip(comma_sources) {
+            let right_source = source_label(table);
+            let mut fields = current_schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect::<Vec<_>>();
+            fields.extend(tagged_fields(&right_schema, &right_source));
+            let schema = Arc::new(Schema::new(fields));
+            let right_width = right_schema.fields().len();
+            let left_width = schema.fields().len() - right_width;
+            sources.push(right_source.clone());
+            let available = sources.iter().map(String::as_str).collect::<Vec<_>>();
+            let on = predicates
+                .iter()
+                .filter(|predicate| {
+                    let refs = predicate.column_refs();
+                    if refs.is_empty() {
+                        return false;
+                    }
+                    let mut has_left = false;
+                    let mut has_right = false;
+                    for index in refs {
+                        if index >= schema.fields().len() {
+                            return false;
+                        }
+                        let source = field_source(schema.field(index));
+                        if !available
+                            .iter()
+                            .any(|left| left.eq_ignore_ascii_case(source))
+                        {
+                            return false;
+                        }
+                        has_left |= index < left_width;
+                        has_right |= index >= left_width;
+                    }
+                    has_left && has_right
+                })
+                .cloned()
+                .reduce(|left, right| {
+                    Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                        .unwrap_or_else(|_| unreachable!("AND of two predicates is valid"))
+                })
+                .ok_or_else(|| PlanError::Bind {
+                    span: table.span(),
+                    message:
+                        "comma JOIN requires a WHERE predicate that connects it to the prior tables"
+                            .to_string(),
+                })?;
+            let span = table.span();
+            let (probe_keys, build_keys, residual) =
+                extract_hash_join(on, left_width, span, JoinKind::Inner)?;
+            current = LogicalPlan::Join {
+                kind: JoinKind::Inner,
+                probe_keys,
+                build_keys,
+                residual,
+                schema: schema.clone(),
+                span,
+                left: Arc::new(current),
+                right: Arc::new(right_plan),
+            };
+            current_schema = schema;
+        }
     }
     let base = apply_where(&current, q, format)?;
 
@@ -213,6 +364,28 @@ fn lower_query(
                     let bound = bind_expr(ast, &input.schema(), format)?;
                     let name = output_name(ast, &bound);
                     exprs.push(NamedExpr { expr: bound, name });
+                }
+            }
+            SelectItem::Aliased {
+                expr: ast, alias, ..
+            } => {
+                if agg_mode {
+                    let mut named = bind_in_agg_context(
+                        ast,
+                        &agg_keys,
+                        &agg_calls,
+                        &agg_asts,
+                        &q.group_by,
+                        format,
+                    )?;
+                    named.name = alias.name.clone();
+                    exprs.push(named);
+                } else {
+                    let bound = bind_expr(ast, &input.schema(), format)?;
+                    exprs.push(NamedExpr {
+                        expr: bound,
+                        name: alias.name.clone(),
+                    });
                 }
             }
         }
@@ -386,6 +559,14 @@ fn source_label(table: &pylon_sql::TableRef) -> String {
         .alias
         .as_ref()
         .map_or_else(|| table.name.name.clone(), |alias| alias.name.clone())
+}
+
+fn field_source(field: &arrow::datatypes::Field) -> &str {
+    field
+        .metadata()
+        .get(SOURCE_METADATA_KEY)
+        .map(String::as_str)
+        .unwrap_or_default()
 }
 
 fn resolve_qualified(
@@ -584,7 +765,37 @@ fn remap_right_columns(expr: Expr, left_width: usize) -> Expr {
                 .collect(),
             else_expr: else_expr.map(|e| Box::new(remap_right_columns(*e, left_width))),
         },
+        Expr::Extract {
+            unit,
+            expr,
+            data_type,
+        } => Expr::Extract {
+            unit,
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+            data_type,
+        },
+        Expr::Substr {
+            expr,
+            start,
+            length,
+            data_type,
+        } => Expr::Substr {
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+            start: Box::new(remap_right_columns(*start, left_width)),
+            length: length.map(|length| Box::new(remap_right_columns(*length, left_width))),
+            data_type,
+        },
         Expr::Subquery { value } => Expr::Subquery { value },
+        Expr::ScalarSubquery { value, data_type } => Expr::ScalarSubquery { value, data_type },
+        Expr::InSubquery {
+            expr,
+            value,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(remap_right_columns(*expr, left_width)),
+            value,
+            negated,
+        },
     }
 }
 
@@ -766,6 +977,67 @@ fn bind_expr_with(
                 .transpose()?;
             bind_case(op, arms, else_b, *span)
         }
+        Ast::Extract { unit, expr, span } => {
+            let inner = bind_expr_with(expr, schema, post_projection, format)?;
+            let unit = match unit {
+                pylon_sql::IntervalField::Year => pylon_expr::ExtractUnit::Year,
+                pylon_sql::IntervalField::Month => pylon_expr::ExtractUnit::Month,
+                pylon_sql::IntervalField::Day => pylon_expr::ExtractUnit::Day,
+                pylon_sql::IntervalField::Hour => pylon_expr::ExtractUnit::Hour,
+                pylon_sql::IntervalField::Minute => pylon_expr::ExtractUnit::Minute,
+                pylon_sql::IntervalField::Second => pylon_expr::ExtractUnit::Second,
+            };
+            if inner.data_type() != DataType::Date32 {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("EXTRACT expects DATE, got {}", inner.data_type()),
+                });
+            }
+            Ok(Expr::Extract {
+                unit,
+                expr: Box::new(inner),
+                data_type: DataType::Int64,
+            })
+        }
+        Ast::Substr {
+            expr,
+            start,
+            length,
+            span,
+        } => {
+            let inner = bind_expr_with(expr, schema, post_projection, format)?;
+            let start = bind_expr_with(start, schema, post_projection, format)?;
+            let length = length
+                .as_ref()
+                .map(|length| bind_expr_with(length, schema, post_projection, format))
+                .transpose()?;
+            if inner.data_type() != DataType::Utf8 {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("SUBSTR expects VARCHAR, got {}", inner.data_type()),
+                });
+            }
+            if start.data_type() != DataType::Int64 {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("SUBSTR start must be Int64, got {}", start.data_type()),
+                });
+            }
+            if let Some(length) = &length
+                && length.data_type() != DataType::Int64
+            {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("SUBSTR length must be Int64, got {}", length.data_type()),
+                });
+            }
+            Ok(Expr::Substr {
+                expr: Box::new(inner),
+                start: Box::new(start),
+                length: length.map(Box::new),
+                data_type: DataType::Utf8,
+            })
+        }
         Ast::Aggregate { .. } | Ast::CountStar(_) => {
             if post_projection {
                 let name = ast_display_for_projection(ast, schema, format)?;
@@ -791,7 +1063,7 @@ fn bind_expr_with(
             negated,
             span,
         } => {
-            let value = lower_subquery(query, format)?;
+            let value = lower_exists_subquery(query, format)?;
             let exists = Expr::Subquery { value };
             if *negated {
                 Expr::logical_not(exists).map_err(|message| PlanError::Bind {
@@ -800,6 +1072,32 @@ fn bind_expr_with(
                 })
             } else {
                 Ok(exists)
+            }
+        }
+        Ast::ScalarSubquery { query, span: _ } => {
+            let (value, data_type) = lower_scalar_subquery(query, format)?;
+            Ok(Expr::ScalarSubquery { value, data_type })
+        }
+        Ast::InSubquery {
+            expr,
+            query,
+            negated,
+            span,
+        } => {
+            let inner = bind_expr_with(expr, schema, post_projection, format)?;
+            let value = lower_in_subquery(query, format)?;
+            let bound = Expr::InSubquery {
+                expr: Box::new(inner),
+                value,
+                negated: false,
+            };
+            if *negated {
+                Expr::logical_not(bound).map_err(|message| PlanError::Bind {
+                    span: *span,
+                    message,
+                })
+            } else {
+                Ok(bound)
             }
         }
     }
@@ -986,8 +1284,12 @@ fn collect_aggregation(
         let ast = match item {
             SelectItem::Expr(ast) => ast,
             SelectItem::Wildcard(_) => continue, // agg+wildcard 的错误在投影阶段报
+            SelectItem::Aliased { expr: ast, .. } => ast,
         };
         collect_agg_calls(ast, input_schema, &mut aggs, &mut asts, format)?;
+    }
+    if let Some(having) = &q.having {
+        collect_agg_calls(having, input_schema, &mut aggs, &mut asts, format)?;
     }
     Ok((keys, aggs, asts))
 }
@@ -1008,15 +1310,32 @@ fn collect_agg_calls(
                 aggs.push(AggExpr {
                     func: AggFunc::Count,
                     arg: None,
+                    distinct: false,
                     name: "count(*)".into(),
                     data_type: DataType::Int64,
                 });
                 asts.push(ast.clone());
             }
         }
-        Ast::Aggregate { func, arg, span } => {
+        Ast::Aggregate {
+            func,
+            arg,
+            distinct,
+            span,
+            ..
+        } => {
+            if *distinct && *func != AggFunc::Count {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: "only COUNT(DISTINCT ...) is supported".into(),
+                });
+            }
             let bound = bind_expr(arg, schema, format)?;
-            let name = format!("{}({bound})", func_name(*func));
+            let name = if *distinct {
+                format!("{}(DISTINCT {bound})", func_name(*func))
+            } else {
+                format!("{}({bound})", func_name(*func))
+            };
             if !aggs.iter().any(|a| a.name == name) {
                 let data_type =
                     aggregate_type(*func, Some(&bound)).map_err(|m| PlanError::Bind {
@@ -1026,6 +1345,7 @@ fn collect_agg_calls(
                 aggs.push(AggExpr {
                     func: *func,
                     arg: Some(bound),
+                    distinct: *distinct,
                     name,
                     data_type,
                 });
@@ -1070,6 +1390,21 @@ fn collect_agg_calls(
             }
             if let Some(else_expr) = else_expr {
                 collect_agg_calls(else_expr, schema, aggs, asts, format)?;
+            }
+        }
+        Ast::Extract { expr, .. } => {
+            collect_agg_calls(expr, schema, aggs, asts, format)?;
+        }
+        Ast::Substr {
+            expr,
+            start,
+            length,
+            ..
+        } => {
+            collect_agg_calls(expr, schema, aggs, asts, format)?;
+            collect_agg_calls(start, schema, aggs, asts, format)?;
+            if let Some(length) = length {
+                collect_agg_calls(length, schema, aggs, asts, format)?;
             }
         }
         _ => {}
@@ -1239,6 +1574,67 @@ fn bind_aggregates_only(
                 .map(|expr| bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format))
                 .transpose()?;
             bind_case(operand, arms, else_expr, *span)
+        }
+        Ast::Extract { expr, span, unit } => {
+            let inner = bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format)?;
+            let unit = match *unit {
+                pylon_sql::IntervalField::Year => pylon_expr::ExtractUnit::Year,
+                pylon_sql::IntervalField::Month => pylon_expr::ExtractUnit::Month,
+                pylon_sql::IntervalField::Day => pylon_expr::ExtractUnit::Day,
+                pylon_sql::IntervalField::Hour => pylon_expr::ExtractUnit::Hour,
+                pylon_sql::IntervalField::Minute => pylon_expr::ExtractUnit::Minute,
+                pylon_sql::IntervalField::Second => pylon_expr::ExtractUnit::Second,
+            };
+            if inner.data_type() != DataType::Date32 {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("EXTRACT expects DATE, got {}", inner.data_type()),
+                });
+            }
+            Ok(Expr::Extract {
+                unit,
+                expr: Box::new(inner),
+                data_type: DataType::Int64,
+            })
+        }
+        Ast::Substr {
+            expr,
+            start,
+            length,
+            span,
+        } => {
+            let inner = bind_agg_subtree(expr, keys, aggs, agg_asts, key_asts, format)?;
+            let start = bind_agg_subtree(start, keys, aggs, agg_asts, key_asts, format)?;
+            let length = length
+                .as_ref()
+                .map(|length| bind_agg_subtree(length, keys, aggs, agg_asts, key_asts, format))
+                .transpose()?;
+            if inner.data_type() != DataType::Utf8 {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("SUBSTR expects VARCHAR, got {}", inner.data_type()),
+                });
+            }
+            if start.data_type() != DataType::Int64 {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("SUBSTR start must be Int64, got {}", start.data_type()),
+                });
+            }
+            if let Some(length) = &length
+                && length.data_type() != DataType::Int64
+            {
+                return Err(PlanError::Bind {
+                    span: *span,
+                    message: format!("SUBSTR length must be Int64, got {}", length.data_type()),
+                });
+            }
+            Ok(Expr::Substr {
+                expr: Box::new(inner),
+                start: Box::new(start),
+                length: length.map(Box::new),
+                data_type: DataType::Utf8,
+            })
         }
         Ast::Column { .. } => unreachable!("由上层 bind_agg_subtree 处理"),
         other => bind_expr(other, &Arc::new(Schema::empty()), format),
@@ -1422,6 +1818,7 @@ fn item_has_aggregate(item: &SelectItem) -> bool {
     match item {
         SelectItem::Expr(ast) => first_aggregate_span(ast).is_some(),
         SelectItem::Wildcard(_) => false,
+        SelectItem::Aliased { expr: ast, .. } => first_aggregate_span(ast).is_some(),
     }
 }
 
@@ -1433,6 +1830,7 @@ fn item_has_aggregate_span(item: &SelectItem) -> Option<Span> {
     match item {
         SelectItem::Expr(ast) => first_aggregate_span(ast),
         SelectItem::Wildcard(_) => None,
+        SelectItem::Aliased { expr: ast, .. } => first_aggregate_span(ast),
     }
 }
 

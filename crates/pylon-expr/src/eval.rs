@@ -179,7 +179,193 @@ fn eval_in(expr: &Expr, morsel: &RecordBatch, schema: &Schema) -> Result<ArrayRe
             value.get();
             morsel.num_rows()
         ]))),
+        Expr::Extract {
+            unit,
+            expr,
+            data_type,
+        } => {
+            let value = eval_in(expr, morsel, schema)?;
+            extract_values(unit, &value, data_type)
+        }
+        Expr::Substr {
+            expr,
+            start,
+            length,
+            data_type,
+        } => {
+            let value = eval_in(expr, morsel, schema)?;
+            let start = eval_in(start, morsel, schema)?;
+            let length = length
+                .as_ref()
+                .map(|length| eval_in(length, morsel, schema))
+                .transpose()?;
+            substr_values(&value, &start, length.as_ref(), data_type)
+        }
+        Expr::ScalarSubquery { value, data_type } => {
+            let scalar = value.get().unwrap_or(Scalar::Null(data_type.clone()));
+            Ok(literal_array(&scalar, morsel.num_rows()))
+        }
+        Expr::InSubquery {
+            expr,
+            value,
+            negated,
+        } => {
+            let left = eval_in(expr, morsel, schema)?;
+            let list = value
+                .get()
+                .ok_or_else(|| ExprError("IN subquery result was not materialized".into()))?;
+            let mut results = Vec::with_capacity(morsel.num_rows());
+            for row in 0..morsel.num_rows() {
+                if left.is_null(row) {
+                    results.push(None);
+                    continue;
+                }
+                let mut saw_null = false;
+                let mut matched = false;
+                for index in 0..list.len() {
+                    if list.is_null(index) {
+                        saw_null = true;
+                        continue;
+                    }
+                    let equal = cmp::eq(&left.slice(row, 1), &list.slice(index, 1))
+                        .map_err(|error| ExprError(format!("IN: {error}")))?;
+                    let equal = equal
+                        .as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .ok_or_else(|| ExprError("IN equality produced non-boolean".into()))?;
+                    if equal.value(0) {
+                        matched = true;
+                        break;
+                    }
+                }
+                let result = if matched {
+                    Some(true)
+                } else if saw_null {
+                    None
+                } else {
+                    Some(false)
+                };
+                results.push(if *negated {
+                    result.map(|value| !value)
+                } else {
+                    result
+                });
+            }
+            Ok(Arc::new(BooleanArray::from(results)))
+        }
     }
+}
+
+#[allow(clippy::result_large_err)]
+fn extract_values(
+    unit: &crate::ExtractUnit,
+    value: &ArrayRef,
+    output_type: &DataType,
+) -> Result<ArrayRef, ExprError> {
+    if value.data_type() != &DataType::Date32 {
+        return Err(ExprError(format!(
+            "EXTRACT expects DATE, got {}",
+            value.data_type()
+        )));
+    }
+    if output_type != &DataType::Int64 {
+        return Err(ExprError("EXTRACT must output Int64".into()));
+    }
+    let dates = value
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .ok_or_else(|| ExprError("EXTRACT input is not a DATE32 array".into()))?;
+    Ok(Arc::new(Int64Array::from_iter(dates.iter().map(|days| {
+        days.map(|days| {
+            let (year, month, day) = days_to_ymd(days);
+            match unit {
+                crate::ExtractUnit::Year => i64::from(year),
+                crate::ExtractUnit::Month => i64::from(month),
+                crate::ExtractUnit::Day => i64::from(day),
+                crate::ExtractUnit::Hour
+                | crate::ExtractUnit::Minute
+                | crate::ExtractUnit::Second => 0,
+            }
+        })
+    }))))
+}
+
+#[allow(clippy::result_large_err)]
+fn substr_values(
+    value: &ArrayRef,
+    start: &ArrayRef,
+    length: Option<&ArrayRef>,
+    output_type: &DataType,
+) -> Result<ArrayRef, ExprError> {
+    if value.data_type() != &DataType::Utf8 {
+        return Err(ExprError(format!(
+            "SUBSTR expects VARCHAR, got {}",
+            value.data_type()
+        )));
+    }
+    if output_type != &DataType::Utf8 {
+        return Err(ExprError("SUBSTR must output VARCHAR".into()));
+    }
+    let strings = value
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| ExprError("SUBSTR input is not a VARCHAR array".into()))?;
+    let starts = as_int64(start, "SUBSTR start")?;
+    let lengths = length
+        .map(|array| as_int64(array, "SUBSTR length"))
+        .transpose()?;
+    Ok(Arc::new(StringArray::from_iter(
+        strings.iter().enumerate().map(|(row, value)| {
+            let start_value = starts.value(row);
+            let length_value = lengths.map(|lengths| lengths.value(row));
+            value.map(|text| {
+                let chars: Vec<char> = text.chars().collect();
+                let start_index = (start_value.saturating_sub(1).max(0)) as usize;
+                let end_index = match length_value {
+                    Some(length_value) if length_value <= 0 => start_index,
+                    Some(length_value) => chars
+                        .len()
+                        .min(start_index + length_value.min(chars.len() as i64) as usize),
+                    None => chars.len(),
+                };
+                chars
+                    .get(start_index..end_index)
+                    .unwrap_or(&[])
+                    .iter()
+                    .collect::<String>()
+            })
+        }),
+    )))
+}
+
+fn as_int64<'a>(array: &'a ArrayRef, context: &'static str) -> Result<&'a Int64Array, ExprError> {
+    array
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| ExprError(format!("{context} expects Int64")))
+}
+
+fn days_to_ymd(days: i32) -> (i32, i32, i32) {
+    let z = i64::from(days) + 719_468;
+    let era = if z >= 0 {
+        z / 146_097
+    } else {
+        (z - 146_096) / 146_097
+    };
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_period = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_period + 2) / 5 + 1;
+    let month = if month_period < 10 {
+        month_period + 3
+    } else {
+        month_period - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month as i32, day as i32)
 }
 
 fn binary_op(op: BinaryOp, l: &dyn Array, r: &dyn Array) -> Result<ArrayRef, ExprError> {
@@ -233,7 +419,7 @@ fn literal_array(value: &Scalar, len: usize) -> ArrayRef {
 }
 
 /// 从单元素数组取出标量（折叠用）。null 元素归一为 typed null。
-pub(crate) fn scalar_at(array: &dyn Array, index: usize) -> Scalar {
+pub fn scalar_at(array: &dyn Array, index: usize) -> Scalar {
     use arrow::datatypes::IntervalUnit;
     let null_of = |t: DataType| Scalar::Null(t.clone());
     match array.data_type() {

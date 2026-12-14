@@ -190,9 +190,6 @@ pub fn physical(pipeline: &Pipeline) -> String {
             }
         }
     }
-    if let Some(n) = pipeline.limit {
-        out.push_str(&format!("  Limit {n}\n"));
-    }
     if let Some(aggregate) = &pipeline.aggregate {
         let keys = aggregate
             .keys
@@ -225,6 +222,9 @@ pub fn physical(pipeline: &Pipeline) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!("  Sort [{keys}]\n"));
+    }
+    if let Some(n) = pipeline.limit {
+        out.push_str(&format!("  Limit {n}\n"));
     }
     out
 }

@@ -150,15 +150,29 @@ pub enum WireExpr {
         when_thens: Vec<(WireExpr, WireExpr)>,
         else_expr: Option<Box<WireExpr>>,
     },
+    Extract {
+        unit: crate::ExtractUnit,
+        expr: Box<WireExpr>,
+        data_type: WireDataType,
+    },
+    Substr {
+        expr: Box<WireExpr>,
+        start: Box<WireExpr>,
+        length: Option<Box<WireExpr>>,
+        data_type: WireDataType,
+    },
 }
 
 impl TryFrom<&Expr> for WireExpr {
     type Error = arrow::error::ArrowError;
 
     fn try_from(value: &Expr) -> Result<Self, Self::Error> {
-        if let Expr::Subquery { .. } = value {
+        if matches!(
+            value,
+            Expr::Subquery { .. } | Expr::ScalarSubquery { .. } | Expr::InSubquery { .. }
+        ) {
             return Err(arrow::error::ArrowError::InvalidArgumentError(
-                "EXISTS subquery expressions cannot cross the wire".to_string(),
+                "subquery expressions cannot cross the wire".to_string(),
             ));
         }
         Ok(match value {
@@ -224,7 +238,34 @@ impl TryFrom<&Expr> for WireExpr {
                     .transpose()?
                     .map(Box::new),
             },
+            Expr::Extract {
+                unit,
+                expr,
+                data_type,
+            } => Self::Extract {
+                unit: *unit,
+                expr: Box::new(WireExpr::try_from(expr.as_ref())?),
+                data_type: WireDataType::try_from(data_type)?,
+            },
+            Expr::Substr {
+                expr,
+                start,
+                length,
+                data_type,
+            } => Self::Substr {
+                expr: Box::new(WireExpr::try_from(expr.as_ref())?),
+                start: Box::new(WireExpr::try_from(start.as_ref())?),
+                length: length
+                    .as_ref()
+                    .map(|length| WireExpr::try_from(length.as_ref()))
+                    .transpose()?
+                    .map(Box::new),
+                data_type: WireDataType::try_from(data_type)?,
+            },
             Expr::Subquery { .. } => unreachable!("checked before expression traversal"),
+            Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } => {
+                unreachable!("checked before expression traversal")
+            }
         })
     }
 }
@@ -294,6 +335,29 @@ impl TryFrom<WireExpr> for Expr {
                     .map(|expr| Expr::try_from(*expr))
                     .transpose()?
                     .map(Box::new),
+            },
+            WireExpr::Extract {
+                unit,
+                expr,
+                data_type,
+            } => Self::Extract {
+                unit,
+                expr: Box::new(Expr::try_from(*expr)?),
+                data_type: DataType::try_from(data_type)?,
+            },
+            WireExpr::Substr {
+                expr,
+                start,
+                length,
+                data_type,
+            } => Self::Substr {
+                expr: Box::new(Expr::try_from(*expr)?),
+                start: Box::new(Expr::try_from(*start)?),
+                length: length
+                    .map(|length| Expr::try_from(*length))
+                    .transpose()?
+                    .map(Box::new),
+                data_type: DataType::try_from(data_type)?,
             },
         })
     }
