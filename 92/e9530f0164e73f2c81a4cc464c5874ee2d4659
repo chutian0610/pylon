@@ -1,0 +1,39 @@
+crates/pylon-plan/src/lib.rs
+  s_b5696480764257::t_aecdbd218f8451 507,519-521,572-580,698,725,729-742,751-756,758-763
+  s_b5696480764257::t_d7e1d7bde0aa3b 590,599-602
+  s_b5696480764257::t_a4eb2c390a6292 591-598
+  s_b5696480764257::t_8b2d17aba8f49d 43-48,505-506,614-616,696-697,941-943
+crates/pylon-exec/tests/exec.rs
+  s_b5696480764257::t_8ea6fb0e631cae 919
+  s_b5696480764257::t_f3d75e33fa3f45 876
+  s_b5696480764257::t_d422b26942176b 711
+  s_b5696480764257::t_610ce1fa0102fa 867-869,873,875,877-878,920
+  s_b5696480764257::t_4a886842448e1b 912-918
+  s_b5696480764257::t_2a200fa722c0fa 703-710,712-714,866,911
+  s_b5696480764257::t_61b216a33fd96b 715-728
+  s_b5696480764257::t_da87c1915119dc 870-872
+  s_b5696480764257::t_d7e1d7bde0aa3b 874
+  s_b5696480764257::t_0ac553bbf89662 921
+crates/pylon-exec/src/lib.rs
+  s_b5696480764257::t_682c42be9e22b8 112,1367-1443
+crates/pylon-distributed/src/lib.rs
+  s_b5696480764257::t_908d68bc391506 257-259
+crates/pylon-plan/src/lower.rs
+  s_b5696480764257::t_a8e4d32257e4cc 159,166-178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "92e9530f0164e73f2c81a4cc464c5874ee2d4659",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  }
+}
