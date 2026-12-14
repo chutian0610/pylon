@@ -487,7 +487,7 @@ fn case_types_unify_across_numeric_string_date_and_null() {
         schema("SELECT CASE WHEN a = 1 THEN 1 ELSE 2.0 END FROM t")
             .field(0)
             .data_type(),
-        &DataType::Decimal128(19, 0)
+        &DataType::Decimal128(20, 1)
     );
     assert_eq!(
         schema("SELECT CASE WHEN a = 1 THEN 'x' ELSE NULL END FROM t")

@@ -149,21 +149,42 @@ pub fn comparison_common_type(l: &DataType, r: &DataType) -> Result<Coercion, St
             });
         }
         if let (Int64, Decimal128(..)) | (Decimal128(..), Int64) = (l, r) {
-            let decimal_int = Decimal128(19, 0);
-            let (cast_l, cast_r) = if l == &Int64 {
-                (Some(decimal_int.clone()), None)
+            let (decimal, decimal_int_side) = if l == &Int64 {
+                (r.clone(), Side::Left)
             } else {
-                (None, Some(decimal_int.clone()))
+                (l.clone(), Side::Right)
+            };
+            let common = comparison_common_type(&decimal, &Decimal128(19, 0))?;
+            let decimal_cast = if decimal_int_side == Side::Left {
+                common.right.clone()
+            } else {
+                common.left.clone()
+            };
+            let int_cast = if decimal_int_side == Side::Left {
+                common.left
+            } else {
+                common.right
+            };
+            let (cast_l, cast_r) = if l == &Int64 {
+                (int_cast, decimal_cast)
+            } else {
+                (decimal_cast, int_cast)
             };
             return Ok(Coercion {
                 left: cast_l,
                 right: cast_r,
-                result: decimal_int,
+                result: common.result,
             });
         }
     }
 
     Err(format!("cannot compare {l} with {r}"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Left,
+    Right,
 }
 
 /// arrow Decimal128 算术的 Hive 结果精度/规模（与 arrow-arith `decimal_op` 一致）。
@@ -222,4 +243,24 @@ fn is_interval(t: &DataType) -> bool {
 
 fn is_date_interval(l: &DataType, r: &DataType) -> bool {
     matches!(l, DataType::Date32) && is_interval(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_int_comparison_uses_one_common_decimal_type() {
+        let coercion = comparison_common_type(&DataType::Decimal128(38, 2), &DataType::Int64)
+            .expect("decimal comparison");
+        assert_eq!(coercion.left, None);
+        assert_eq!(coercion.right, Some(DataType::Decimal128(38, 2)));
+        assert_eq!(coercion.result, DataType::Decimal128(38, 2));
+
+        let coercion = comparison_common_type(&DataType::Int64, &DataType::Decimal128(10, 4))
+            .expect("decimal comparison");
+        assert_eq!(coercion.left, Some(DataType::Decimal128(23, 4)));
+        assert_eq!(coercion.right, Some(DataType::Decimal128(23, 4)));
+        assert_eq!(coercion.result, DataType::Decimal128(23, 4));
+    }
 }
