@@ -1,0 +1,20 @@
+crates/pylon-expr/src/eval.rs
+  s_b5696480764257::t_3af35e03e88d37 23,214,218-219,225-243,250
+  s_b5696480764257::t_3f8da05995a992 220-224
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "593f633adad12d92ef478276db2ca01986eb8f32",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  }
+}
