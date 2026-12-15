@@ -215,8 +215,8 @@ FROM (
 GROUP BY o_year
 ORDER BY o_year
 """,
-        PARTIAL,
-        ("comma JOIN graph",),
+        SUPPORTED,
+        (),
     ),
     9: TpcHQuery(
         "product type profit measure",
@@ -239,8 +239,8 @@ FROM (
 GROUP BY nation, o_year
 ORDER BY nation, o_year DESC
 """,
-        PARTIAL,
-        ("comma JOIN graph",),
+        SUPPORTED,
+        (),
     ),
     10: TpcHQuery(
         "returned item reporting",
@@ -304,8 +304,8 @@ WHERE o_orderkey = l_orderkey
 GROUP BY l_shipmode
 ORDER BY l_shipmode
 """,
-        PARTIAL,
-        ("CASE aggregate planning",),
+        SUPPORTED,
+        (),
     ),
     13: TpcHQuery(
         "customer distribution",
@@ -337,8 +337,8 @@ WHERE l_partkey = p_partkey
   AND l_shipdate >= DATE '1995-09-01'
   AND l_shipdate < DATE '1995-10-01'
 """,
-        PARTIAL,
-        ("CASE aggregate planning",),
+        SUPPORTED,
+        (),
     ),
     15: TpcHQuery(
         "top supplier",

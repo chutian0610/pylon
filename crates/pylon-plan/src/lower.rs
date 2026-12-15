@@ -194,16 +194,86 @@ fn lower_query(
         current_schema = schema;
     }
     if !q.comma_joins.is_empty() {
+        let mut comma_sources = Vec::with_capacity(q.comma_joins.len());
+        for table in &q.comma_joins {
+            let (plan, schema) = bound_source(table, format, &ctes)?;
+            comma_sources.push((plan, schema));
+        }
+        let base_width = current_schema.fields().len();
+        let offsets: Vec<usize> = {
+            let mut offsets = Vec::with_capacity(comma_sources.len());
+            let mut cum = base_width;
+            for (_, schema) in &comma_sources {
+                offsets.push(cum);
+                cum += schema.fields().len();
+            }
+            offsets
+        };
+        let widths: Vec<usize> = comma_sources
+            .iter()
+            .map(|(_, schema)| schema.fields().len())
+            .collect();
         let mut all_fields = current_schema
             .fields()
             .iter()
             .map(|field| field.as_ref().clone())
             .collect::<Vec<_>>();
-        let mut comma_sources = Vec::with_capacity(q.comma_joins.len());
-        for table in &q.comma_joins {
-            let (plan, schema) = bound_source(table, format, &ctes)?;
-            all_fields.extend(tagged_fields(&schema, &source_label(table)));
-            comma_sources.push((plan, schema));
+        for (i, (_, schema)) in comma_sources.iter().enumerate() {
+            all_fields.extend(tagged_fields(schema, &source_label(&q.comma_joins[i])));
+        }
+        let all_schema = Arc::new(Schema::new(all_fields));
+        let connectivity_predicates = q
+            .selection
+            .as_ref()
+            .map(|selection| {
+                bind_expr(selection, &all_schema, format).map(|predicate| {
+                    let mut conjuncts = Vec::new();
+                    split_conjuncts(predicate, &mut conjuncts);
+                    conjuncts
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let mut order: Vec<usize> = Vec::with_capacity(q.comma_joins.len());
+        {
+            let mut remaining: Vec<usize> = (0..q.comma_joins.len()).collect();
+            while !remaining.is_empty() {
+                let position = remaining
+                    .iter()
+                    .position(|&i| {
+                        let start = offsets[i];
+                        let end = start + widths[i];
+                        connectivity_predicates.iter().any(|predicate| {
+                            let refs = predicate.column_refs();
+                            let has_self = refs.iter().any(|index| *index >= start && *index < end);
+                            let has_connected = refs.iter().any(|index| *index < base_width)
+                                || order.iter().any(|&j| {
+                                    let js = offsets[j];
+                                    let je = js + widths[j];
+                                    refs.iter().any(|index| *index >= js && *index < je)
+                                });
+                            has_self && has_connected
+                        })
+                    })
+                    .ok_or_else(|| PlanError::Bind {
+                        span: q.comma_joins.iter().map(|t| t.span()).fold(Span::new(0, 0), Span::merge),
+                        message: "comma JOIN requires a WHERE predicate that connects it to the prior tables".to_string(),
+                    })?;
+                let table_index = remaining.remove(position);
+                order.push(table_index);
+            }
+        }
+        let ordered_sources: Vec<(LogicalPlan, SchemaRef)> =
+            order.iter().map(|&i| comma_sources[i].clone()).collect();
+        let ordered_tables: Vec<&pylon_sql::ast::TableRef> =
+            order.iter().map(|&i| &q.comma_joins[i]).collect();
+        let mut all_fields = current_schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        for (table, (_, schema)) in ordered_tables.iter().zip(&ordered_sources) {
+            all_fields.extend(tagged_fields(schema, &source_label(table)));
         }
         let all_schema = Arc::new(Schema::new(all_fields));
         let predicates = q
@@ -228,7 +298,35 @@ fn lower_query(
                 sources.push(source);
             }
         }
-        for (table, (right_plan, right_schema)) in q.comma_joins.iter().zip(comma_sources) {
+        let mut order: Vec<usize> = Vec::with_capacity(q.comma_joins.len());
+        let mut remaining: Vec<usize> = (0..q.comma_joins.len()).collect();
+        while !remaining.is_empty() {
+            let position = remaining
+                .iter()
+                .position(|&i| {
+                    let start = offsets[i];
+                    let end = start + widths[i];
+                    predicates.iter().any(|predicate| {
+                        let refs = predicate.column_refs();
+                        let has_joined = refs.iter().any(|index| *index < start);
+                        let has_self = refs.iter().any(|index| *index >= start && *index < end);
+                        has_joined && has_self
+                    })
+                })
+                .ok_or_else(|| PlanError::Bind {
+                    span: q
+                        .comma_joins
+                        .iter()
+                        .map(|t| t.span())
+                        .fold(Span::new(0, 0), Span::merge),
+                    message:
+                        "comma JOIN requires a WHERE predicate that connects it to the prior tables"
+                            .to_string(),
+                })?;
+            let table_index = remaining.remove(position);
+            order.push(table_index);
+        }
+        for (table, (right_plan, right_schema)) in ordered_tables.into_iter().zip(ordered_sources) {
             let right_source = source_label(table);
             let mut fields = current_schema
                 .fields()
@@ -1822,6 +1920,99 @@ fn ast_same(a: &Ast, b: &Ast) -> bool {
             },
         ) => x == y && ast_same(xa, ya),
         (CountStar(_), CountStar(_)) => true,
+        (
+            Case {
+                operand: xo,
+                when_thens: xa,
+                else_expr: xe,
+                ..
+            },
+            Case {
+                operand: yo,
+                when_thens: ya,
+                else_expr: ye,
+                ..
+            },
+        ) => {
+            let operand_same = match (xo, yo) {
+                (Some(a), Some(b)) => ast_same(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            let arms_same = xa.len() == ya.len()
+                && xa
+                    .iter()
+                    .zip(ya)
+                    .all(|((aw, at), (bw, bt))| ast_same(aw, bw) && ast_same(at, bt));
+            let else_same = match (xe, ye) {
+                (Some(a), Some(b)) => ast_same(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            operand_same && arms_same && else_same
+        }
+        (
+            Like {
+                expr: xe,
+                pattern: xp,
+                negated: xn,
+                ..
+            },
+            Like {
+                expr: ye,
+                pattern: yp,
+                negated: yn,
+                ..
+            },
+        ) => xn == yn && ast_same(xe, ye) && ast_same(xp, yp),
+        (
+            InList {
+                expr: xe,
+                values: xvs,
+                negated: xn,
+                ..
+            },
+            InList {
+                expr: ye,
+                values: yvs,
+                negated: yn,
+                ..
+            },
+        ) => {
+            xn == yn
+                && ast_same(xe, ye)
+                && xvs.len() == yvs.len()
+                && xvs.iter().zip(yvs).all(|(xv, yv)| ast_same(xv, yv))
+        }
+        (
+            Extract {
+                unit: xu, expr: xe, ..
+            },
+            Extract {
+                unit: yu, expr: ye, ..
+            },
+        ) => xu == yu && ast_same(xe, ye),
+        (
+            Substr {
+                expr: xe,
+                start: xs,
+                length: xl,
+                ..
+            },
+            Substr {
+                expr: ye,
+                start: ys,
+                length: yl,
+                ..
+            },
+        ) => {
+            let length_same = match (xl, yl) {
+                (Some(a), Some(b)) => ast_same(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            ast_same(xe, ye) && ast_same(xs, ys) && length_same
+        }
         _ => false,
     }
 }
