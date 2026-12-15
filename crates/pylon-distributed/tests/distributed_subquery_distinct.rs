@@ -1,5 +1,7 @@
 use std::fs::{self, File};
 use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, RecordBatch};
@@ -57,6 +59,45 @@ async fn start_worker(endpoint: String, data_dir: &Path) -> JoinHandle<()> {
             .await
             .expect("worker should serve until cancelled");
     })
+}
+
+fn duckdb_binary() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("PYLON_DUCKDB") {
+        return Some(PathBuf::from(explicit));
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|path| path.join("duckdb"))
+            .find(|path| path.is_file())
+    })
+}
+
+fn duckdb_int_rows(duckdb: &Path, sql: &str) -> Vec<Vec<Option<i64>>> {
+    let output = Command::new(duckdb)
+        .args(["-csv", "-noheader", "-nullvalue", "NULL", "-c", sql])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "duckdb failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.split(',')
+                .map(|value| (value != "NULL").then(|| value.parse().unwrap()))
+                .collect()
+        })
+        .collect()
+}
+
+fn sorted_int_rows(result: &pylon_plan::QueryResult) -> Vec<Vec<Option<i64>>> {
+    let mut rows = int_rows(result);
+    rows.sort();
+    rows
 }
 
 #[allow(clippy::result_large_err)]
@@ -150,9 +191,39 @@ async fn uncorrelated_subqueries_match_local_across_workers() {
         .unwrap();
         assert_same_result(sql, &local, &one_worker);
         assert_same_result(sql, &local, &two_workers);
+        let Some(duckdb) = duckdb_binary() else {
+            if std::env::var_os("PYLON_REQUIRE_DUCKDB").is_some() {
+                panic!("PYLON_REQUIRE_DUCKDB is set but duckdb was not found");
+            }
+            continue;
+        };
+        let glob = dir.path().join("values").join("*.parquet");
+        let glob = glob.to_str().unwrap();
+        let duck_sql = sql.replace("FROM values", &format!("FROM read_parquet('{glob}')"));
+        let expected = duckdb_int_rows(&duckdb, &duck_sql);
+        assert_eq!(sorted_int_rows(&local), expected, "{sql} local vs DuckDB");
+        assert_eq!(
+            sorted_int_rows(&two_workers),
+            expected,
+            "{sql} 2W vs DuckDB"
+        );
     }
     worker_1.abort();
     worker_2.abort();
+}
+
+#[test]
+fn encode_fragment_rejects_unmaterialized_subqueries() {
+    let dir = fixture();
+    let format = pylon_table::ParquetDirFormat::new(dir.path());
+    let pipeline = pylon_plan::plan(
+        "SELECT (SELECT max(v) FROM values) AS max_v FROM values",
+        &format,
+    )
+    .unwrap();
+    assert!(!pipeline.subqueries.is_empty());
+    let error = pylon_distributed::encode_fragment(&pipeline, &[]).unwrap_err();
+    assert!(matches!(error, pylon_distributed::FragmentError::Encode(_)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
