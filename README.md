@@ -92,6 +92,7 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 
 - Rust 1.85+
 - Docker Compose（本地使用 `docker-compose` 命令）
+- uv，`check_python.sh` 会用它临时提供锁定版本的 Python 依赖
 - Python 虚拟环境 `.venv`，包含 `pyiceberg`、`pyarrow`、`duckdb`
 - 仓库根目录 `.env` 提供 `PYLON_MINIO_PASSWORD`
 
@@ -104,6 +105,9 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 ./scripts/check_python.sh
 ./scripts/check_env.sh
 ```
+
+`check_python.sh` 同时执行 Ruff、Python oracle 单元测试和 TPC-H parser/plan
+能力守卫；依赖由 uv 临时环境提供，守卫前会构建 `pylon` CLI。
 
 ### 本地 SQL 快速验证
 
