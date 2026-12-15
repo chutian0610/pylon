@@ -1,0 +1,23 @@
+scripts/generate_tpch.py
+  s_b5696480764257::t_ea32bb6d7e353f 423
+  s_b5696480764257::t_0fa19ef24c11ce 268,394-399,412-415,426-449
+  s_b5696480764257::t_895860a6c80a2d 416-422,424-425
+  s_b5696480764257::t_7a054ed9670166 272-277
+  s_b5696480764257::t_354ae1a64bcf8f 10,13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "058eb751a18d54b1a8b0bda3b73fcae860354ac2",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  }
+}
