@@ -9,7 +9,6 @@ import os
 from decimal import Decimal
 
 import pyarrow as pa
-
 from pyiceberg.catalog import load_catalog
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.schema import Schema
@@ -31,19 +30,59 @@ PHONE_COUNTRIES = ["13", "17", "18", "23", "29", "30", "31"]
 TPCH_SCHEMAS: dict[str, Schema] = {}
 REGIONS = ["AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST"]
 NATIONS = [
-    "ALGERIA", "ARGENTINA", "BRAZIL", "CANADA", "EGYPT",
-    "ETHIOPIA", "FRANCE", "GERMANY", "INDIA", "INDONESIA",
-    "IRAN", "IRAQ", "JAPAN", "JORDAN", "KENYA",
-    "MOROCCO", "MOZAMBIQUE", "PERU", "CHINA", "ROMANIA",
-    "SAUDI ARABIA", "VIETNAM", "RUSSIA", "UNITED KINGDOM", "UNITED STATES",
+    "ALGERIA",
+    "ARGENTINA",
+    "BRAZIL",
+    "CANADA",
+    "EGYPT",
+    "ETHIOPIA",
+    "FRANCE",
+    "GERMANY",
+    "INDIA",
+    "INDONESIA",
+    "IRAN",
+    "IRAQ",
+    "JAPAN",
+    "JORDAN",
+    "KENYA",
+    "MOROCCO",
+    "MOZAMBIQUE",
+    "PERU",
+    "CHINA",
+    "ROMANIA",
+    "SAUDI ARABIA",
+    "VIETNAM",
+    "RUSSIA",
+    "UNITED KINGDOM",
+    "UNITED STATES",
 ]
 SEGMENTS = ["AUTOMOBILE", "BUILDING", "FURNITURE", "MACHINERY", "HOUSEHOLD"]
 NATION_REGIONS = [
-    0, 1, 1, 1, 0,
-    0, 3, 3, 2, 2,
-    2, 2, 2, 4, 0,
-    0, 0, 1, 2, 3,
-    4, 2, 3, 3, 1,
+    0,
+    1,
+    1,
+    1,
+    0,
+    0,
+    3,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    4,
+    0,
+    0,
+    0,
+    1,
+    2,
+    3,
+    4,
+    2,
+    3,
+    3,
+    1,
 ]
 
 
@@ -58,10 +97,13 @@ def build_tpch_schemas() -> dict[str, Schema]:
         "orders": orders_schema(),
         "lineitem": lineitem_schema(),
     }
+
+
 CONTAINERS = ["SM BOX", "MED BOX", "LG BOX", "SM CASE", "MED CASE", "LG CASE"]
 PRIORITIES = ["1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW"]
 INSTRUCTIONS = ["DELIVER IN PERSON", "COLLECT COD", "NONE", "TAKE BACK RETURN"]
 MODES = ["MAIL", "AIR", "BOAT", "FOB", "SHIP", "RAIL", "REG AIR", "TRUCK"]
+
 
 def catalog_properties() -> dict[str, str]:
     endpoint = os.environ.get("PYLON_ICEBERG_S3_ENDPOINT")
@@ -106,10 +148,7 @@ def write_table(
         stop = min(start + rows_per_file, total_rows)
         table.append(
             pa.Table.from_arrays(
-                [
-                    pa.array(values[start:stop], type=field.type)
-                    for field, values in zip(arrow_schema, columns)
-                ],
+                [pa.array(values[start:stop], type=field.type) for field, values in zip(arrow_schema, columns)],
                 schema=arrow_schema,
             )
         )
@@ -238,19 +277,12 @@ def generate(scale_factor: int) -> dict[str, list]:
     supplier_keys = list(range(1, supplier_rows + 1))
     customer_keys = list(range(1, customer_rows + 1))
     part_keys = list(range(part_rows))
-    partsupp_part_keys = [
-        index if index < part_rows else index % part_rows
-        for index in range(partsupp_rows)
-    ]
+    partsupp_part_keys = [index if index < part_rows else index % part_rows for index in range(partsupp_rows)]
     partsupp_supp_keys = [
-        (((index % part_rows) * 4 + (index // part_rows) % 4) % supplier_rows) + 1
-        for index in range(partsupp_rows)
+        (((index % part_rows) * 4 + (index // part_rows) % 4) % supplier_rows) + 1 for index in range(partsupp_rows)
     ]
     lineitem_part_keys = [(index * 7) % part_rows for index in range(lineitem_rows)]
-    lineitem_supp_keys = [
-        (((lineitem_part_keys[index]) * 4) % supplier_rows) + 1
-        for index in range(lineitem_rows)
-    ]
+    lineitem_supp_keys = [(((lineitem_part_keys[index]) * 4) % supplier_rows) + 1 for index in range(lineitem_rows)]
     lineitem_order_keys = [(index // 4) + 1 for index in range(lineitem_rows)]
     order_keys = list(range(1, order_rows + 1))
 
@@ -274,9 +306,7 @@ def generate(scale_factor: int) -> dict[str, list]:
             [f"11-{(key % 100):02d}-{(key // 100) % 10000:04d}" for key in supplier_keys],
             [Decimal((key % 2000) + 100) for key in supplier_keys],
             [
-                "Customer Complaints are recorded"
-                if key % 101 == 0
-                else f"supplier comments {key % 97}"
+                "Customer Complaints are recorded" if key % 101 == 0 else f"supplier comments {key % 97}"
                 for key in supplier_keys
             ],
         ],
@@ -286,8 +316,7 @@ def generate(scale_factor: int) -> dict[str, list]:
             [f"customer address {key}" for key in customer_keys],
             [(key - 1) % 25 for key in customer_keys],
             [
-                f"{PHONE_COUNTRIES[key % len(PHONE_COUNTRIES)]}-"
-                f"{(key % 100):02d}-{(key // 100) % 10000:04d}"
+                f"{PHONE_COUNTRIES[key % len(PHONE_COUNTRIES)]}-{(key % 100):02d}-{(key // 100) % 10000:04d}"
                 for key in customer_keys
             ],
             [Decimal((key % 5000) + 10) for key in customer_keys],
@@ -297,9 +326,7 @@ def generate(scale_factor: int) -> dict[str, list]:
         "part": [
             part_keys,
             [
-                "green" if index % 19 == 0
-                else "forest" if index % 23 == 0
-                else f"part {index} tan"
+                "green" if index % 19 == 0 else "forest" if index % 23 == 0 else f"part {index} tan"
                 for index in part_keys
             ],
             [f"Manufacturer#{index % 5 + 1}" for index in part_keys],
@@ -338,19 +365,12 @@ def generate(scale_factor: int) -> dict[str, list]:
             lineitem_part_keys,
             lineitem_supp_keys,
             [index % 4 + 1 for index in range(lineitem_rows)],
-            [
-                Decimal(90) if index < 1000
-                else Decimal(1 + (index % 50))
-                for index in range(lineitem_rows)
-            ],
+            [Decimal(90) if index < 1000 else Decimal(1 + (index % 50)) for index in range(lineitem_rows)],
             [Decimal((index % 100) + 1) * Decimal("100") for index in range(lineitem_rows)],
             [Decimal(index % 5) * Decimal("0.01") for index in range(lineitem_rows)],
             [Decimal(index % 5) * Decimal("0.01") for index in range(lineitem_rows)],
             [RETURN_FLAGS[index % len(RETURN_FLAGS)] for index in range(lineitem_rows)],
-            [
-                ORDER_LINE_STATUSES[index % len(ORDER_LINE_STATUSES)]
-                for index in range(lineitem_rows)
-            ],
+            [ORDER_LINE_STATUSES[index % len(ORDER_LINE_STATUSES)] for index in range(lineitem_rows)],
             [ship_base + dt.timedelta(days=index % 2500) for index in range(lineitem_rows)],
             [ship_base + dt.timedelta(days=(index + 5) % 2500) for index in range(lineitem_rows)],
             [

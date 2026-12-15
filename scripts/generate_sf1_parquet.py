@@ -34,9 +34,7 @@ BASE_DATE = dt.date(1992, 1, 1)
 
 
 def stable_value(seed: int, modulo: int) -> int:
-    state = (seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) & (
-        (1 << 64) - 1
-    )
+    state = (seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) & ((1 << 64) - 1)
     return (state >> 16) % modulo
 
 

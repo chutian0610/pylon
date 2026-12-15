@@ -1,0 +1,17 @@
+target-version = "py312"
+line-length = 120
+
+[lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "ISC", # implicit string concatenation
+]
+ignore = [
+    "E501", # line too long (ruff format handles this)
+]
+
+[lint.isort]
+known-first-party = ["duckdb_oracle", "generate_tpch", "generate_sf1_parquet", "test_duckdb_oracle", "tpch_queries"]

@@ -98,6 +98,7 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 ./scripts/cargo.sh fmt --all -- --check
 ./scripts/cargo.sh clippy --workspace --all-targets -- -D warnings
 ./scripts/cargo.sh test --workspace
+./scripts/check_python.sh
 ./scripts/check_env.sh
 ```
 

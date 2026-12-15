@@ -6,32 +6,30 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import os
+import pathlib
+import re
 import subprocess
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-import pathlib
-import re
-import tempfile
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-import duckdb
-
 from generate_tpch import TPCH_SCHEMAS
 from tpch_queries import (
     PARTIAL,
+    QUERIES,
     SUPPORTED,
     TABLE_NAMES,
     UNSUPPORTED,
-    QUERIES,
     Capability,
     TpcHQuery,
     get_query,
 )
-
 
 PYLON_ENV = {
     "PYLON_ICEBERG_REST_URI": os.environ.get("PYLON_ICEBERG_REST_URI", "http://localhost:8181/catalog"),
@@ -178,9 +176,7 @@ def create_views(catalog, connection) -> None:
         files = [f"'{path}'" for path in parquet_uris(table)]
         if not files:
             raise SystemExit(f"{name}: Iceberg table has no Parquet data files")
-        connection.execute(
-            f"CREATE OR REPLACE VIEW {name} AS SELECT * FROM read_parquet([{', '.join(files)}])"
-        )
+        connection.execute(f"CREATE OR REPLACE VIEW {name} AS SELECT * FROM read_parquet([{', '.join(files)}])")
 
 
 def run_pylon(sql: str) -> list:
@@ -248,10 +244,7 @@ def _probe_pylon_language(sql_by_number: dict[int, str]) -> dict[int, PylonLangu
             )
             pq.write_table(empty_table, table_directory / "empty.parquet")
 
-        return {
-            number: _pylon_language_result(sql, directory)
-            for number, sql in sql_by_number.items()
-        }
+        return {number: _pylon_language_result(sql, directory) for number, sql in sql_by_number.items()}
 
 
 def canonical_contract_errors(queries: Mapping[int, TpcHQuery]) -> list[str]:
@@ -286,9 +279,7 @@ def capability_metadata_errors(
         expected = queries[number].pylon_capability
         actual = probe.actual_capability
         conservative_partial = (
-            expected == PARTIAL
-            and actual == SUPPORTED
-            and bool(queries[number].unsupported_features)
+            expected == PARTIAL and actual == SUPPORTED and bool(queries[number].unsupported_features)
         )
         if expected != actual and not conservative_partial:
             errors.append(
@@ -305,16 +296,11 @@ def check_tpc_h_contracts() -> None:
         for error in canonical_errors:
             print(f"CANONICAL DRIFT: {error}")
 
-    probes = _probe_pylon_language(
-        {number: query.sql for number, query in sorted(QUERIES.items())}
-    )
+    probes = _probe_pylon_language({number: query.sql for number, query in sorted(QUERIES.items())})
     capability_errors = capability_metadata_errors(QUERIES, probes.get)
     for number in sorted(QUERIES):
         query = QUERIES[number]
-        print(
-            f"Q{number}: metadata={query.pylon_capability} "
-            f"actual={probes[number].actual_capability}"
-        )
+        print(f"Q{number}: metadata={query.pylon_capability} actual={probes[number].actual_capability}")
     for error in capability_errors:
         print(f"CAPABILITY DRIFT: {error}")
 

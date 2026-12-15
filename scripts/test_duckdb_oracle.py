@@ -14,7 +14,7 @@ from duckdb_oracle import (
     canonical_contract_errors,
     capability_metadata_errors,
 )
-from tpch_queries import PARTIAL, SUPPORTED, UNSUPPORTED, QUERIES, TpcHQuery
+from tpch_queries import PARTIAL, QUERIES, SUPPORTED, UNSUPPORTED, TpcHQuery
 
 
 def query(
@@ -27,10 +27,7 @@ def query(
 
 
 def all_queries(**overrides: TpcHQuery) -> dict[int, TpcHQuery]:
-    queries = {
-        number: query(number, f"SELECT {number}")
-        for number in range(1, 23)
-    }
+    queries = {number: query(number, f"SELECT {number}") for number in range(1, 23)}
     queries.update(overrides)
     return queries
 
@@ -106,9 +103,16 @@ class CapabilityMetadataTests(unittest.TestCase):
 
         errors = capability_metadata_errors(queries, probes.get)
 
-        self.assertEqual(errors, ["Q2: metadata=pylon-unsupported actual=pylon-partial; "
-                                  "capability metadata must match the parser/plan probe "
-                                  "(PARTIAL may stay conservative when runtime limitations are declared)"])
+        self.assertEqual(
+            errors,
+            [
+                (
+                    "Q2: metadata=pylon-unsupported actual=pylon-partial; "
+                    "capability metadata must match the parser/plan probe "
+                    "(PARTIAL may stay conservative when runtime limitations are declared)"
+                )
+            ],
+        )
 
 
 if __name__ == "__main__":
