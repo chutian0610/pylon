@@ -920,6 +920,25 @@ fn nested_join_projections_preserve_outermost_shape() {
 }
 
 #[test]
+fn scan_pipeline_applies_projection_before_nested_aggregate() {
+    let (_dir, format) = join_fixture();
+    let sql = "SELECT COUNT(*) FROM join_right r \
+               JOIN (SELECT DISTINCT right_value FROM join_right) d \
+                 ON r.right_value = d.right_value";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [5]);
+
+    let sql = "SELECT COUNT(*) FROM join_right r \
+               LEFT JOIN (SELECT DISTINCT right_value FROM join_right) d \
+                 ON r.right_value = d.right_value \
+               WHERE d.right_value IS NULL";
+    let result = run(sql, &format, &PipelineDriver::default());
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [0]);
+}
+
+#[test]
 fn comma_hash_joins_plan_each_edge_from_the_available_prefix() {
     let (dir, format) = join_fixture();
     write_third_join_table(dir.path()).unwrap();

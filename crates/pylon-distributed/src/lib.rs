@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use arrow::datatypes::SchemaBuilder;
+use arrow::array::RecordBatch;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightClient, FlightData, FlightDescriptor, FlightInfo,
@@ -10,9 +10,9 @@ use arrow_flight::{
 };
 use futures_util::{Stream, StreamExt};
 use pylon_exec::PipelineDriver;
-use pylon_expr::Expr;
+use pylon_expr::{Expr, Scalar, scalar_at};
 use pylon_plan::{Operator, Pipeline};
-use pylon_table::{ParquetDirFormat, TableFormat};
+use pylon_table::{ParquetDirFormat, ScanPlan, TableFormat};
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -20,6 +20,9 @@ pub const WORKER_HEALTH_ACTION: &str = "pylon-health";
 
 type FlightStream<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send>>;
 type ServiceResult<T> = std::result::Result<Response<T>, Status>;
+
+#[cfg(test)]
+mod memory_tests;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FragmentError {
@@ -402,7 +405,7 @@ fn once_stream<T: Send + 'static>(value: std::result::Result<T, Status>) -> Flig
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "request_type", rename_all = "snake_case")]
 enum ExchangeRequest {
     Join(JoinExchangeRequest),
     Shuffle(ShuffleRequest),
@@ -429,7 +432,12 @@ fn batch_memory_size(batch: &arrow::array::RecordBatch) -> usize {
     batch
         .columns()
         .iter()
-        .map(|column| column.get_array_memory_size())
+        .map(|column| {
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| column.get_array_memory_size())
+        })
         .sum()
 }
 
@@ -1004,23 +1012,7 @@ pub async fn run_remote_query(
     format: &dyn pylon_table::TableFormat,
 ) -> std::result::Result<pylon_plan::QueryResult, CoordinatorError> {
     let pipeline = pylon_plan::plan(sql, format)?;
-    if !pipeline.join_stages.is_empty() {
-        return run_distributed_join(&[endpoint.to_string()], sql, format).await;
-    }
-    if pipeline.sort.is_some() {
-        return Err(CoordinatorError::UnsupportedOperator);
-    }
-    if pipeline.aggregate.as_ref().is_some_and(|spec| {
-        spec.keys
-            .iter()
-            .any(|key| group_key_may_be_null(key, &pipeline.scan_schema))
-    }) {
-        return Err(CoordinatorError::UnsupportedOperator);
-    }
-    let fragment = decode_fragment(&encode_fragment(&pipeline, &[])?)?;
-    run_remote_scan(endpoint, &fragment)
-        .await
-        .map_err(CoordinatorError::from)
+    execute_pipeline(&[endpoint.to_string()], pipeline).await
 }
 
 fn group_key_may_be_null(key: &Expr, scan_schema: &arrow::datatypes::SchemaRef) -> bool {
@@ -1095,7 +1087,11 @@ pub fn hash_partition_batches_by_columns(
             .map_err(|error| FragmentError::Execute(error.to_string()))?;
         let mut row_assignments = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
-            let key_bytes = encoded.row(row).data().to_vec();
+            let key_bytes = if key_indices.is_empty() {
+                Vec::new()
+            } else {
+                encoded.row(row).data().to_vec()
+            };
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             key_bytes.hash(&mut hasher);
             let partition = (hasher.finish() as usize) % num_partitions;
@@ -1195,13 +1191,8 @@ fn join_key_indices(
 fn require_supported_join_pipeline(
     pipeline: &Pipeline,
 ) -> Result<&[pylon_plan::JoinStage], CoordinatorError> {
-    if pipeline.source_pipeline.is_some() || !pipeline.subqueries.is_empty() {
-        return Err(CoordinatorError::UnsupportedCapability {
-            what: "CTE or subquery join inputs".to_string(),
-        });
-    }
     for stage in pipeline.join_stages.iter() {
-        if stage.build_scan.is_none() || stage.build_pipeline.is_some() {
+        if stage.build_scan.is_none() && stage.build_pipeline.is_none() {
             return Err(CoordinatorError::UnsupportedCapability {
                 what: "derived distributed join build inputs".to_string(),
             });
@@ -1341,39 +1332,289 @@ pub async fn run_distributed_join(
         ));
     }
     let pipeline = pylon_plan::plan(sql, format)?;
-    let stages = require_supported_join_pipeline(&pipeline)?;
-    let mut combined_batches = Vec::new();
-    let mut current_schema = pipeline.scan_schema.clone();
-    for (stage_index, stage) in stages.iter().enumerate() {
-        let build_schema =
-            stage
-                .build_schema
-                .clone()
-                .ok_or_else(|| CoordinatorError::UnsupportedCapability {
-                    what: "join build schema".to_string(),
-                })?;
-        let probe_schema = current_schema.clone();
-        let mut join_spec = stage.spec.clone();
-        let mut stage_schema = SchemaBuilder::from(probe_schema.as_ref().clone());
-        for field in build_schema.fields() {
-            stage_schema.push(field.as_ref().clone());
-        }
-        join_spec.schema = std::sync::Arc::new(stage_schema.finish());
+    execute_pipeline(endpoints, pipeline).await
+}
 
-        let probe_batches = if stage_index == 0 {
-            let probe_fragment =
-                fragment_for_scan(&pipeline.table, &pipeline.scan, &probe_schema, Vec::new())?;
-            scan_join_input(endpoints, &probe_fragment).await?
+fn placeholder_pipeline(schema: arrow::datatypes::SchemaRef) -> Pipeline {
+    Pipeline {
+        table: String::new(),
+        scan: ScanPlan {
+            projection: Vec::new(),
+            splits: Vec::new(),
+        },
+        scan_schema: schema.clone(),
+        ops: Vec::new(),
+        output_schema: schema,
+        limit: None,
+        aggregate: None,
+        pre_aggregate: None,
+        pre_aggregate_filter: None,
+        pre_aggregate_projection: None,
+        post_aggregate_projection: None,
+        sort: None,
+        join_stages: Vec::new(),
+        post_aggregate_filter: None,
+        source_pipeline: None,
+        subqueries: Vec::new(),
+    }
+}
+
+async fn materialize_subqueries(
+    endpoints: &[String],
+    pipeline: &mut Pipeline,
+) -> Result<(), CoordinatorError> {
+    for index in 0..pipeline.subqueries.len() {
+        let schema = pipeline.subqueries[index].pipeline.output_schema.clone();
+        let subquery_pipeline = std::mem::replace(
+            &mut pipeline.subqueries[index].pipeline,
+            placeholder_pipeline(schema.clone()),
+        );
+        let result = Box::pin(execute_pipeline(endpoints, subquery_pipeline)).await?;
+        match &pipeline.subqueries[index].value {
+            pylon_plan::SubqueryValue::Bool(value) => {
+                value.set(result.batches.iter().any(|batch| batch.num_rows() > 0));
+            }
+            pylon_plan::SubqueryValue::Scalar(value) => {
+                let row_count: usize = result.batches.iter().map(RecordBatch::num_rows).sum();
+                if row_count > 1 {
+                    return Err(CoordinatorError::Fragment(FragmentError::Execute(
+                        "scalar subquery returned more than one row".to_string(),
+                    )));
+                }
+                let scalar = result
+                    .batches
+                    .iter()
+                    .find(|batch| batch.num_rows() > 0)
+                    .map(|batch| scalar_at(batch.column(0).as_ref(), 0))
+                    .unwrap_or_else(|| Scalar::Null(schema.field(0).data_type().clone()));
+                value.set(Some(scalar));
+            }
+            pylon_plan::SubqueryValue::List(value) => {
+                if result.batches.is_empty() {
+                    value.set(arrow::array::new_null_array(schema.field(0).data_type(), 0));
+                } else {
+                    let list = arrow::compute::concat_batches(&schema, &result.batches).map_err(
+                        |error| {
+                            CoordinatorError::Fragment(FragmentError::Execute(error.to_string()))
+                        },
+                    )?;
+                    value.set(list.column(0).clone());
+                }
+            }
+        }
+    }
+    pipeline.subqueries.clear();
+    Ok(())
+}
+
+async fn execute_pipeline(
+    endpoints: &[String],
+    mut pipeline: Pipeline,
+) -> Result<pylon_plan::QueryResult, CoordinatorError> {
+    if endpoints.is_empty() {
+        return Err(CoordinatorError::Catalog(
+            "no worker endpoints configured".to_string(),
+        ));
+    }
+    materialize_subqueries(endpoints, &mut pipeline).await?;
+    if !pipeline.join_stages.is_empty() {
+        return run_join_pipeline(endpoints, pipeline).await;
+    }
+    if can_distribute_aggregate(&pipeline) {
+        return run_distributed_aggregate_pipeline(endpoints, pipeline).await;
+    }
+    execute_scan_pipeline(endpoints, pipeline).await
+}
+
+fn can_distribute_aggregate(pipeline: &Pipeline) -> bool {
+    pipeline.source_pipeline.is_none()
+        && pipeline.aggregate.is_some()
+        && pipeline.pre_aggregate.is_none()
+        && pipeline.post_aggregate_filter.is_none()
+        && pipeline.sort.is_none()
+        && pipeline.limit.is_none()
+        && !pipeline.aggregate.as_ref().is_some_and(|spec| {
+            spec.aggs.iter().any(|agg| agg.distinct)
+                || spec
+                    .keys
+                    .iter()
+                    .any(|key| group_key_may_be_null(key, &pipeline.scan_schema))
+        })
+}
+
+async fn execute_scan_pipeline(
+    endpoints: &[String],
+    pipeline: Pipeline,
+) -> Result<pylon_plan::QueryResult, CoordinatorError> {
+    let scan_schema = pipeline.scan_schema.clone();
+    let fragment = fragment_for_scan(&pipeline.table, &pipeline.scan, &scan_schema, Vec::new())?;
+    let mut batches = scan_join_input(endpoints, &fragment).await?;
+    if batches.is_empty() {
+        batches.push(empty_exchange_batch(&scan_schema)?);
+    }
+    let result_batches = PipelineDriver::default()
+        .run_prebuilt_post_join(&pipeline, batches)
+        .map_err(|error| CoordinatorError::Fragment(FragmentError::Execute(error.to_string())))?;
+    Ok(pylon_plan::QueryResult {
+        schema: pipeline.output_schema,
+        batches: result_batches,
+    })
+}
+
+async fn run_distributed_aggregate_pipeline(
+    endpoints: &[String],
+    pipeline: Pipeline,
+) -> Result<pylon_plan::QueryResult, CoordinatorError> {
+    let spec = pipeline
+        .aggregate
+        .clone()
+        .ok_or(CoordinatorError::UnsupportedOperator)?;
+    let mut combined_batches = Vec::new();
+    let num_workers = endpoints.len();
+    let post_aggregate_projection = pipeline.post_aggregate_projection.clone();
+    let mut partial_pipeline = pipeline;
+    partial_pipeline.aggregate = Some(pylon_exec::partial_aggregate_spec(&spec));
+    partial_pipeline.output_schema = pylon_exec::partial_aggregate_schema(&spec);
+    partial_pipeline.post_aggregate_projection = None;
+    let full_fragment = decode_fragment(&encode_fragment(&partial_pipeline, &[])?)?;
+    let total_files = full_fragment.files.len();
+    let files_per_worker = total_files.div_ceil(num_workers);
+
+    let mut partial_results = Vec::with_capacity(num_workers);
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let start = index * files_per_worker;
+        let end = ((index + 1) * files_per_worker).min(total_files);
+        let mut fragment = full_fragment.clone();
+        fragment.files = full_fragment.files[start..end].to_vec();
+        let batches = run_partial_scan(endpoint, &fragment).await?;
+        partial_results.push(batches);
+    }
+
+    let all_partials = partial_results.into_iter().flatten().collect::<Vec<_>>();
+    let key_count = spec.keys.len();
+    let final_workers = if key_count == 0 {
+        &endpoints[..1]
+    } else {
+        endpoints
+    };
+    let mut partitions = hash_partition_batches(&all_partials, key_count, final_workers.len())?;
+    let shuffle_request = ShuffleRequest {
+        final_aggregate: wire_aggregate_spec(&spec)?,
+        post_aggregate_projection: post_aggregate_projection
+            .as_ref()
+            .map(|(exprs, schema)| -> std::result::Result<_, FragmentError> {
+                Ok((
+                    exprs
+                        .iter()
+                        .map(pylon_expr::serde::WireExpr::try_from)
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|error| FragmentError::Encode(error.to_string()))?,
+                    encode_schema(schema)?,
+                ))
+            })
+            .transpose()?,
+    };
+
+    let mut final_results = Vec::with_capacity(num_workers);
+    for (index, endpoint) in final_workers.iter().enumerate() {
+        let batches = std::mem::take(&mut partitions[index]);
+        let result = exchange_with_worker(endpoint, &shuffle_request, batches).await?;
+        final_results.push(result);
+    }
+
+    let mut schema = None;
+    for result in final_results {
+        if schema.is_none() {
+            schema = Some(result.schema.clone());
+        }
+        combined_batches.extend(result.batches);
+    }
+    Ok(pylon_plan::QueryResult {
+        schema: schema.ok_or(CoordinatorError::UnsupportedOperator)?,
+        batches: combined_batches,
+    })
+}
+
+async fn run_join_pipeline(
+    endpoints: &[String],
+    mut pipeline: Pipeline,
+) -> Result<pylon_plan::QueryResult, CoordinatorError> {
+    let stage_count = {
+        let stages = require_supported_join_pipeline(&pipeline)?;
+        stages.len()
+    };
+    let has_source_pipeline = pipeline.source_pipeline.is_some();
+    let (mut probe_input_batches, mut current_schema) =
+        if let Some(source_pipeline) = pipeline.source_pipeline.take() {
+            let result = Box::pin(execute_pipeline(endpoints, *source_pipeline)).await?;
+            if result.schema != pipeline.scan_schema {
+                return Err(CoordinatorError::Fragment(FragmentError::Decode(
+                    "join source pipeline schema differs from planned probe schema".to_string(),
+                )));
+            }
+            (result.batches, pipeline.scan_schema.clone())
+        } else {
+            (Vec::new(), pipeline.scan_schema.clone())
+        };
+    let mut combined_batches = Vec::new();
+    for stage_index in 0..stage_count {
+        let (build_schema, build_pipeline, build_scan) = {
+            let stage = &mut pipeline.join_stages[stage_index];
+            let build_schema = stage.build_schema.clone().ok_or_else(|| {
+                CoordinatorError::UnsupportedCapability {
+                    what: "join build schema".to_string(),
+                }
+            })?;
+            (
+                build_schema,
+                stage.build_pipeline.take(),
+                stage.build_scan.take(),
+            )
+        };
+        let probe_schema = current_schema.clone();
+        let join_spec = pipeline.join_stages[stage_index].spec.clone();
+
+        let mut probe_batches = if stage_index == 0 {
+            if has_source_pipeline {
+                std::mem::take(&mut probe_input_batches)
+            } else {
+                let probe_fragment =
+                    fragment_for_scan(&pipeline.table, &pipeline.scan, &probe_schema, Vec::new())?;
+                scan_join_input(endpoints, &probe_fragment).await?
+            }
         } else {
             std::mem::take(&mut combined_batches)
         };
-        let build_scan = stage.build_scan.as_ref().expect("checked above");
-        let build_fragment =
-            fragment_for_scan(&stage.build_table, build_scan, &build_schema, Vec::new())?;
-        let build_batches = scan_join_input(endpoints, &build_fragment).await?;
+        if stage_index == 0 && probe_batches.is_empty() {
+            probe_batches.push(empty_exchange_batch(&probe_schema)?);
+        }
+        let build_batches = if let Some(build_pipeline) = build_pipeline {
+            let result = Box::pin(execute_pipeline(endpoints, *build_pipeline)).await?;
+            if result.schema != build_schema {
+                return Err(CoordinatorError::Fragment(FragmentError::Decode(
+                    "derived join build schema differs from planned build schema".to_string(),
+                )));
+            }
+            result.batches
+        } else {
+            let build_scan = build_scan.as_ref().expect("checked above");
+            let build_fragment = fragment_for_scan(
+                &pipeline.join_stages[stage_index].build_table,
+                build_scan,
+                &build_schema,
+                Vec::new(),
+            )?;
+            scan_join_input(endpoints, &build_fragment).await?
+        };
         add_exchange_batches(add_exchange_batches(0, &probe_batches)?, &build_batches)?;
-        let probe_key_indices = join_key_indices(&stage.spec.probe_keys, &probe_schema)?;
-        let build_key_indices = join_key_indices(&stage.spec.build_keys, &build_schema)?;
+        let probe_key_indices = join_key_indices(
+            &pipeline.join_stages[stage_index].spec.probe_keys,
+            &probe_schema,
+        )?;
+        let build_key_indices = join_key_indices(
+            &pipeline.join_stages[stage_index].spec.build_keys,
+            &build_schema,
+        )?;
         let probe_partitions =
             hash_partition_batches_by_columns(&probe_batches, &probe_key_indices, endpoints.len())?;
         let build_partitions =
@@ -1388,7 +1629,6 @@ pub async fn run_distributed_join(
             probe_row_count: 0,
             memory_limit_bytes: JOIN_EXCHANGE_MEMORY_LIMIT_BYTES,
         };
-        let is_last_stage = stage_index == stages.len() - 1;
         for ((endpoint, probe_batches), build_batches) in
             endpoints.iter().zip(probe_partitions).zip(build_partitions)
         {
@@ -1406,7 +1646,7 @@ pub async fn run_distributed_join(
             combined_batches.extend(result.batches);
         }
         current_schema = join_spec.schema.clone();
-        if !is_last_stage && combined_batches.is_empty() {
+        if stage_index + 1 != stage_count && combined_batches.is_empty() {
             combined_batches.push(empty_exchange_batch(&join_spec.schema)?);
         }
     }
@@ -1438,95 +1678,7 @@ pub async fn run_distributed_query(
     format: &dyn pylon_table::TableFormat,
 ) -> std::result::Result<pylon_plan::QueryResult, CoordinatorError> {
     let pipeline = pylon_plan::plan(sql, format)?;
-    if !pipeline.join_stages.is_empty() {
-        return run_distributed_join(endpoints, sql, format).await;
-    }
-    if pipeline.sort.is_some() {
-        return Err(CoordinatorError::UnsupportedOperator);
-    }
-    let Some(spec) = pipeline.aggregate.clone() else {
-        return run_remote_query(
-            endpoints.first().ok_or_else(|| {
-                CoordinatorError::Catalog("no worker endpoints configured".to_string())
-            })?,
-            sql,
-            format,
-        )
-        .await;
-    };
-    if spec
-        .keys
-        .iter()
-        .any(|key| group_key_may_be_null(key, &pipeline.scan_schema))
-    {
-        return Err(CoordinatorError::UnsupportedOperator);
-    }
-
-    let num_workers = endpoints.len();
-    let post_aggregate_projection = pipeline.post_aggregate_projection.clone();
-    let mut partial_pipeline = pipeline;
-    partial_pipeline.aggregate = Some(pylon_exec::partial_aggregate_spec(&spec));
-    partial_pipeline.output_schema = pylon_exec::partial_aggregate_schema(&spec);
-    partial_pipeline.post_aggregate_projection = None;
-    let full_fragment = decode_fragment(&encode_fragment(&partial_pipeline, &[])?)?;
-    let total_files = full_fragment.files.len();
-    let files_per_worker = total_files.div_ceil(num_workers);
-
-    // Phase 1: 每个 worker 执行 partial aggregate（扫描各自负责的文件子集）
-    let mut partial_results = Vec::with_capacity(num_workers);
-    for (index, endpoint) in endpoints.iter().enumerate() {
-        let start = index * files_per_worker;
-        let end = ((index + 1) * files_per_worker).min(total_files);
-        let mut fragment = full_fragment.clone();
-        fragment.files = full_fragment.files[start..end].to_vec();
-        let batches = run_partial_scan(endpoint, &fragment).await?;
-        partial_results.push(batches);
-    }
-
-    // Phase 2: coordinator 按 hash partition 收集所有 partial batches，然后分发给 workers
-    let all_partials = partial_results.into_iter().flatten().collect::<Vec<_>>();
-    let key_count = spec.keys.len();
-    let mut partitions = hash_partition_batches(&all_partials, key_count, num_workers)?;
-
-    // Phase 3: 每个 worker merge 自己 partition 的数据
-    let shuffle_request = ShuffleRequest {
-        final_aggregate: wire_aggregate_spec(&spec)?,
-        post_aggregate_projection: post_aggregate_projection
-            .as_ref()
-            .map(|(exprs, schema)| -> std::result::Result<_, FragmentError> {
-                Ok((
-                    exprs
-                        .iter()
-                        .map(pylon_expr::serde::WireExpr::try_from)
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                        .map_err(|error| FragmentError::Encode(error.to_string()))?,
-                    encode_schema(schema)?,
-                ))
-            })
-            .transpose()?,
-    };
-
-    let mut final_results = Vec::with_capacity(num_workers);
-    for (index, endpoint) in endpoints.iter().enumerate() {
-        let batches = std::mem::take(&mut partitions[index]);
-        let result = exchange_with_worker(endpoint, &shuffle_request, batches).await?;
-        final_results.push(result);
-    }
-
-    // 合并所有 worker 的 final results（每个 worker 只处理自己 partition 的组，
-    // 不应该有重叠的 keys，因此可以直接拼接 batches）
-    let mut combined_batches = Vec::new();
-    let mut schema = None;
-    for result in final_results {
-        if schema.is_none() {
-            schema = Some(result.schema.clone());
-        }
-        combined_batches.extend(result.batches);
-    }
-    Ok(pylon_plan::QueryResult {
-        schema: schema.ok_or(CoordinatorError::UnsupportedOperator)?,
-        batches: combined_batches,
-    })
+    execute_pipeline(endpoints, pipeline).await
 }
 
 /// 请求 worker 执行 partial aggregate 并返回中间 schema batches。
