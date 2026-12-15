@@ -396,6 +396,9 @@ fn physical(
     }
     let mut limit = None;
     let mut aggregate = None;
+    let mut pre_aggregate = None;
+    let mut pre_aggregate_filter = None;
+    let mut pre_aggregate_projection = None;
     let mut sort = None;
     let mut project: Option<(Vec<Expr>, SchemaRef)> = None;
     let mut pre_aggregate_filters: Vec<Expr> = Vec::new();
@@ -415,6 +418,10 @@ fn physical(
                 input,
             } => {
                 if aggregate.is_some() {
+                    if pre_aggregate_projection.is_none() {
+                        let plain: Vec<Expr> = exprs.iter().map(|e| e.expr.clone()).collect();
+                        pre_aggregate_projection = Some((plain, schema.clone()));
+                    }
                     node = input;
                 } else {
                     let plain: Vec<Expr> = exprs.iter().map(|e| e.expr.clone()).collect();
@@ -437,15 +444,25 @@ fn physical(
                 input,
                 ..
             } => {
-                aggregate = Some(AggregateSpec {
+                let spec = AggregateSpec {
                     keys: keys.iter().map(|key| key.expr.clone()).collect(),
                     aggs: aggs.clone(),
                     schema: schema.clone(),
-                });
-                post_aggregate_filter = above_aggregate_filters.drain(..).reduce(|left, right| {
-                    Expr::binary(pylon_expr::BinaryOp::And, left, right)
-                        .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
-                });
+                };
+                if aggregate.is_some() {
+                    pre_aggregate = Some(spec);
+                    pre_aggregate_filter = pre_aggregate_filters.drain(..).reduce(|left, right| {
+                        Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                            .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
+                    });
+                } else {
+                    aggregate = Some(spec);
+                    post_aggregate_filter =
+                        above_aggregate_filters.drain(..).reduce(|left, right| {
+                            Expr::binary(pylon_expr::BinaryOp::And, left, right)
+                                .unwrap_or_else(|_| unreachable!("AND of predicates is valid"))
+                        });
+                }
                 node = input;
             }
             LogicalPlan::Sort { keys, input, .. } => {
@@ -481,6 +498,9 @@ fn physical(
         node,
         limit,
         aggregate,
+        pre_aggregate,
+        pre_aggregate_filter,
+        pre_aggregate_projection,
         sort,
         project,
         pipeline_filters,
@@ -862,6 +882,9 @@ fn physical_scan(
     plan: &LogicalPlan,
     limit: Option<u64>,
     aggregate: Option<AggregateSpec>,
+    pre_aggregate: Option<AggregateSpec>,
+    pre_aggregate_filter: Option<Expr>,
+    pre_aggregate_projection: Option<(Vec<Expr>, SchemaRef)>,
     sort: Option<SortSpec>,
     project: Option<(Vec<Expr>, SchemaRef)>,
     filters: Vec<Expr>,
@@ -938,9 +961,9 @@ fn physical_scan(
         }),
         limit,
         aggregate,
-        pre_aggregate: None,
-        pre_aggregate_filter: None,
-        pre_aggregate_projection: None,
+        pre_aggregate,
+        pre_aggregate_filter,
+        pre_aggregate_projection,
         post_aggregate_projection,
         sort,
         join_stages: Vec::new(),

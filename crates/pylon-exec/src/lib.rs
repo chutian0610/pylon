@@ -1542,7 +1542,10 @@ impl PipelineDriver {
         // ---- 计算侧：固定数量的专用线程 ----
         let ops: Arc<[Operator]> = pipeline.ops.clone().into();
         let state = State::new(pipeline, join);
-        let barrier = state.is_barrier() || state.join.is_some() || pipeline.sort.is_some();
+        let barrier = state.is_barrier()
+            || pipeline.pre_aggregate.is_some()
+            || state.join.is_some()
+            || pipeline.sort.is_some();
         let sink = Arc::new(Sink::new(if barrier { None } else { pipeline.limit }));
         let mut workers = Vec::with_capacity(self.compute_threads.max(1));
         for i in 0..self.compute_threads.max(1) {
@@ -1603,6 +1606,54 @@ impl PipelineDriver {
             return Err(err);
         }
         let morsels = sink.take_morsels();
+        let morsels = if let Some(spec) = &pipeline.pre_aggregate {
+            let state = HashAggregateState::new(spec);
+            for batch in &morsels {
+                state.update(batch)?;
+            }
+            let mut batches = state.finalize()?;
+            if let Some(predicate) = &pipeline.pre_aggregate_filter {
+                batches = batches
+                    .into_iter()
+                    .map(|batch| {
+                        #[allow(clippy::result_large_err)]
+                        pipeline::eval(
+                            &Operator::Filter {
+                                predicate: predicate.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            if let Some((exprs, schema)) = &pipeline.pre_aggregate_projection {
+                batches = batches
+                    .into_iter()
+                    .map(|batch| {
+                        #[allow(clippy::result_large_err)]
+                        pipeline::eval(
+                            &Operator::Project {
+                                exprs: exprs.clone(),
+                                schema: schema.clone(),
+                            },
+                            &batch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            batches
+        } else {
+            morsels
+        };
+        let morsels = if let Some(spec) = &pipeline.aggregate {
+            let state = HashAggregateState::new(spec);
+            for batch in &morsels {
+                state.update(batch)?;
+            }
+            state.finalize()?
+        } else {
+            morsels
+        };
         if let Some(aggregate) = state.take_aggregate() {
             let mut batches = aggregate.finalize()?;
             if let Some(predicate) = &pipeline.post_aggregate_filter {

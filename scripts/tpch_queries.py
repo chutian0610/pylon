@@ -360,7 +360,7 @@ WHERE s_suppkey = supplier_no
   )
 ORDER BY s_suppkey
 """,
-        PARTIAL,
+        SUPPORTED,
         ("scalar subquery over a CTE",),
     ),
     16: TpcHQuery(
