@@ -1,0 +1,37 @@
+scripts/run_m3_acceptance.sh
+  s_b5696480764257::t_d44b34467cfd25 4
+  s_b5696480764257::t_da15e6bbc42e3d 41-42,87-88,94-96,100-101,105,108-109,117-119,124-141,145-147,157-160,163-198,213,217,219-220,247-250,252-253,255-263
+  s_b5696480764257::t_0877eccd820149 111-113
+README.md
+  s_b5696480764257::t_5b2218ea50705c 73-75,227-229,239,241-242
+  s_b5696480764257::t_d44b34467cfd25 240
+docs/benchmarks/m3-sf1.md
+  s_b5696480764257::t_855b5fa932999a 10-11,13-14
+  s_b5696480764257::t_44881bd1393b99 3-4,15-58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "279d20f2ff47b573ea9f901bba5bf0d34da6df23",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_00b281b3a2eaa8": 28,
+    "t_05236fbfe4927f": 28,
+    "t_0877eccd820149": 28,
+    "t_5b2218ea50705c": 28,
+    "t_7115cc06d134c3": 28,
+    "t_855b5fa932999a": 28,
+    "t_d44b34467cfd25": 28,
+    "t_da15e6bbc42e3d": 28
+  }
+}
