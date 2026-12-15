@@ -381,8 +381,8 @@ WHERE p_partkey = ps_partkey
 GROUP BY p_brand, p_type, p_size
 ORDER BY supplier_cnt DESC, p_brand, p_type, p_size
 """,
-        PARTIAL,
-        ("distributed COUNT(DISTINCT)",),
+        SUPPORTED,
+        (),
     ),
     17: TpcHQuery(
         "small-quantity-order revenue",
@@ -455,8 +455,8 @@ WHERE (
       AND l_shipinstruct = 'DELIVER IN PERSON'
   )
 """,
-        PARTIAL,
-        ("OR join predicate",),
+        SUPPORTED,
+        (),
     ),
     20: TpcHQuery(
         "potential part promotion",

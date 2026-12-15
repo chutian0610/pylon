@@ -799,7 +799,7 @@ fn join_stage(
         }
         _ => (
             None,
-            None,
+            Some(right.schema().clone()),
             Some(Box::new(physical(right, format, subqueries)?)),
         ),
     };
