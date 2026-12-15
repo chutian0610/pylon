@@ -83,8 +83,8 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
   见 ADR-0009）。
 - 不使用 DataFusion 运行时；UPDATE / DELETE / MERGE INTO / CTAS 不在当前范围。
 - 分布式 JOIN 支持链式 hash join 与 JOIN 后过滤/投影/聚合/HAVING/排序/LIMIT；
-  无关联子查询会在 coordinator 侧先物化；关联子查询和 DISTINCT 聚合目前仅
-  单机执行，远程 fragment 会明确拒绝。
+  无关联子查询会在 coordinator 侧先物化，`COUNT(DISTINCT)` 使用精确去重集合
+  做可合并聚合；关联子查询目前仅单机执行，未物化子查询 fragment 会明确拒绝。
 
 ## 快速上手
 

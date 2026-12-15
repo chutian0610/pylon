@@ -551,6 +551,14 @@ fn build_aggregate_arrays(
 #[allow(clippy::result_large_err)]
 fn build_aggregate_array(agg: &AggExpr, values: &[&AggValue]) -> Result<ArrayRef, ExecError> {
     match agg.func {
+        AggFunc::Count if is_partial_distinct_count(agg) => {
+            Ok(Arc::new(arrow::array::BinaryArray::from_iter_values(
+                values
+                    .iter()
+                    .map(|value| encode_distinct_blob(value.distinct.as_ref()))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )))
+        }
         AggFunc::Count => Ok(Arc::new(arrow::array::Int64Array::from(
             values
                 .iter()
@@ -854,7 +862,7 @@ impl HashAggregateState {
             .enumerate()
             .map(
                 |(agg_index, agg)| -> Result<Option<arrow::row::Rows>, ExecError> {
-                    if !agg.distinct {
+                    if !agg.distinct || is_partial_distinct_payload(agg) {
                         return Ok(None);
                     }
                     let Some(array) = arg_arrays[agg_index].as_ref() else {
@@ -908,13 +916,34 @@ impl HashAggregateState {
                         if let Some(array) = &arg_arrays[agg_index] {
                             if !array.is_null(row) {
                                 if agg.distinct {
-                                    let rows = distinct_rows[agg_index]
-                                        .as_ref()
-                                        .expect("distinct aggregate rows");
-                                    state
-                                        .distinct
-                                        .get_or_insert_default()
-                                        .insert(rows.row(row).data().to_vec());
+                                    if is_partial_distinct_payload(agg) {
+                                        let values = array
+                                            .as_any()
+                                            .downcast_ref::<arrow::array::BinaryArray>()
+                                            .ok_or_else(|| {
+                                                ExecError::Internal(
+                                                    "distinct aggregate partial requires Binary"
+                                                        .into(),
+                                                )
+                                            })?;
+                                        if !values.is_null(row) {
+                                            let blob = values.value(row);
+                                            for value in decode_distinct_blob(blob)? {
+                                                state
+                                                    .distinct
+                                                    .get_or_insert_default()
+                                                    .insert(value);
+                                            }
+                                        }
+                                    } else {
+                                        let rows = distinct_rows[agg_index]
+                                            .as_ref()
+                                            .expect("distinct aggregate rows");
+                                        state
+                                            .distinct
+                                            .get_or_insert_default()
+                                            .insert(rows.row(row).data().to_vec());
+                                    }
                                 } else {
                                     state.count += 1;
                                 }
@@ -1004,7 +1033,13 @@ impl HashAggregateState {
                 .iter()
                 .map(|agg| {
                     if agg.func == AggFunc::Count {
-                        Arc::new(arrow::array::Int64Array::from(vec![0_i64])) as ArrayRef
+                        if is_partial_distinct_count(agg) {
+                            Arc::new(arrow::array::BinaryArray::from_iter_values([
+                                Vec::<u8>::new(),
+                            ])) as ArrayRef
+                        } else {
+                            Arc::new(arrow::array::Int64Array::from(vec![0_i64])) as ArrayRef
+                        }
                     } else {
                         arrow::array::new_null_array(&agg.data_type, 1)
                     }
@@ -1751,6 +1786,12 @@ impl PipelineDriver {
     }
 }
 
+/// Evaluate one operator against an already materialized Arrow batch.
+#[allow(clippy::result_large_err)]
+pub fn eval_operator(operator: &Operator, batch: &RecordBatch) -> Result<RecordBatch, ExecError> {
+    pipeline::eval(operator, batch)
+}
+
 /// 计算线程主循环：认领 Morsel → 依次过算子 → 推入 Sink。全程同步，无 await。
 fn compute_loop(
     rx: Receiver<RecordBatch>,
@@ -1800,6 +1841,66 @@ const PARTIAL_MIN_COLUMN: &str = "pylon_min";
 const PARTIAL_MAX_COLUMN: &str = "pylon_max";
 const PARTIAL_AVG_SUM_COLUMN: &str = "pylon_avg_sum";
 const PARTIAL_AVG_COUNT_COLUMN: &str = "pylon_avg_count";
+const PARTIAL_DISTINCT_COLUMN: &str = "pylon_distinct";
+
+fn is_partial_distinct_count(agg: &pylon_plan::AggExpr) -> bool {
+    agg.func == AggFunc::Count
+        && agg.distinct
+        && agg.name == PARTIAL_DISTINCT_COLUMN
+        && agg.data_type == DataType::Binary
+}
+
+fn is_partial_distinct_payload(agg: &pylon_plan::AggExpr) -> bool {
+    agg.distinct
+        && agg.arg.as_ref().is_some_and(|arg| match arg {
+            pylon_expr::Expr::Column { name, .. } => name.as_ref() == PARTIAL_DISTINCT_COLUMN,
+            _ => false,
+        })
+}
+
+#[allow(clippy::result_large_err)]
+fn encode_distinct_blob(
+    distinct: Option<&std::collections::HashSet<Vec<u8>>>,
+) -> Result<Vec<u8>, ExecError> {
+    let mut blob = Vec::new();
+    if let Some(distinct) = distinct {
+        blob.extend_from_slice(&(distinct.len() as u64).to_le_bytes());
+        for value in distinct {
+            blob.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            blob.extend_from_slice(value);
+        }
+    } else {
+        blob.extend_from_slice(&0_u64.to_le_bytes());
+    }
+    Ok(blob)
+}
+
+#[allow(clippy::result_large_err)]
+fn decode_distinct_blob(mut blob: &[u8]) -> Result<Vec<Vec<u8>>, ExecError> {
+    #[allow(clippy::result_large_err)]
+    let mut read = |count: usize| -> Result<&[u8], ExecError> {
+        if blob.len() < count {
+            return Err(ExecError::Operator(
+                "Aggregate: invalid distinct blob".into(),
+            ));
+        }
+        let (value, rest) = blob.split_at(count);
+        blob = rest;
+        Ok(value)
+    };
+    let count = u64::from_le_bytes(read(8)?.try_into().expect("fixed-size length")) as usize;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length = u64::from_le_bytes(read(8)?.try_into().expect("fixed-size length")) as usize;
+        values.push(read(length)?.to_vec());
+    }
+    if !blob.is_empty() {
+        return Err(ExecError::Operator(
+            "Aggregate: trailing distinct blob".into(),
+        ));
+    }
+    Ok(values)
+}
 
 /// Partial aggregate 输出的中间 schema：keys 原样在前，聚合输出展开为中间列。
 pub fn partial_aggregate_schema(spec: &pylon_plan::AggregateSpec) -> arrow::datatypes::SchemaRef {
@@ -1814,8 +1915,16 @@ pub fn partial_aggregate_schema(spec: &pylon_plan::AggregateSpec) -> arrow::data
     for agg in &spec.aggs {
         match agg.func {
             AggFunc::Count => fields.push(arrow::datatypes::Field::new(
-                PARTIAL_COUNT_COLUMN,
-                DataType::Int64,
+                if agg.distinct {
+                    PARTIAL_DISTINCT_COLUMN
+                } else {
+                    PARTIAL_COUNT_COLUMN
+                },
+                if agg.distinct {
+                    DataType::Binary
+                } else {
+                    DataType::Int64
+                },
                 true,
             )),
             AggFunc::Sum => fields.push(arrow::datatypes::Field::new(
@@ -1876,10 +1985,18 @@ pub fn partial_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> pylon_plan::A
         match agg.func {
             AggFunc::Count => aggs.push(AggExpr {
                 func: AggFunc::Count,
-                arg: None,
-                distinct: false,
-                name: PARTIAL_COUNT_COLUMN.to_string(),
-                data_type: DataType::Int64,
+                arg: if agg.distinct { agg.arg.clone() } else { None },
+                distinct: agg.distinct,
+                name: if agg.distinct {
+                    PARTIAL_DISTINCT_COLUMN.to_string()
+                } else {
+                    PARTIAL_COUNT_COLUMN.to_string()
+                },
+                data_type: if agg.distinct {
+                    DataType::Binary
+                } else {
+                    DataType::Int64
+                },
             }),
             AggFunc::Sum => aggs.push(AggExpr {
                 func: AggFunc::Sum,
@@ -1993,13 +2110,27 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
     for agg in &spec.aggs {
         match agg.func {
             AggFunc::Count => {
-                merge_aggs.push(AggExpr {
-                    func: AggFunc::Sum,
-                    arg: Some(Expr::column(column, PARTIAL_COUNT_COLUMN, DataType::Int64)),
-                    distinct: false,
-                    name: agg.name.clone(),
-                    data_type: DataType::Int64,
-                });
+                if agg.distinct {
+                    merge_aggs.push(AggExpr {
+                        func: AggFunc::Count,
+                        arg: Some(Expr::column(
+                            column,
+                            PARTIAL_DISTINCT_COLUMN,
+                            DataType::Binary,
+                        )),
+                        distinct: true,
+                        name: agg.name.clone(),
+                        data_type: DataType::Int64,
+                    });
+                } else {
+                    merge_aggs.push(AggExpr {
+                        func: AggFunc::Sum,
+                        arg: Some(Expr::column(column, PARTIAL_COUNT_COLUMN, DataType::Int64)),
+                        distinct: false,
+                        name: agg.name.clone(),
+                        data_type: DataType::Int64,
+                    });
+                }
                 column += 1;
             }
             AggFunc::Sum => {
