@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCALE_FACTOR="${PYLON_TPCH_SCALE_FACTOR:-0.01}"
+SCALE_FACTOR="${PYLON_TPCH_SCALE_FACTOR:-1}"
 WORKERS="${PYLON_M3_WORKERS:-2}"
 RUNS="${PYLON_BENCHMARK_RUNS:-1}"
 OUTPUT=""
@@ -38,6 +38,8 @@ if [[ "$RUNS" -lt 1 ]]; then
 fi
 
 ./scripts/cargo.sh build -p pylon -p pylon-worker
+./scripts/cargo.sh test -p pylon-distributed --test distributed_join \
+  join_exchange_memory_limit_returns_user_visible_error -- --exact
 
 DATA_DIR="$(mktemp -d /tmp/pylon-m3-acceptance.XXXXXX)"
 result_file="$(mktemp)"
@@ -82,44 +84,67 @@ done
 : > "$result_file"
 : > "$benchmark_file"
 
-PYTHONPATH=scripts .venv/bin/python - "$result_file" "$benchmark_file" <<'PY'
+PYTHONPATH=scripts .venv/bin/python - "$result_file" "$benchmark_file" "$DATA_DIR" "$RUNS" <<'PY'
+import os
 import pathlib
 import subprocess
 import sys
 import time
 
-from tpch_queries import QUERIES
+import duckdb
+from duckdb_oracle import compare_rows, normalized_rows, numeric_cell
+from tpch_queries import QUERIES, TABLE_NAMES
 
 result_path = pathlib.Path(sys.argv[1])
 benchmark_path = pathlib.Path(sys.argv[2])
-runs = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+data_dir = pathlib.Path(sys.argv[3])
+runs = int(sys.argv[4])
 failed = []
 
 
-def rendered_rows(stdout: str) -> list[tuple[str, ...]]:
+def pylon_rows(stdout: str) -> list[list[str]]:
     rows = []
     for line in stdout.splitlines()[2:]:
-        if not line.strip() or set(line.strip()) == {"-"}:
+        text = line.strip()
+        if not text or set(text) == {"-"} or text.startswith("("):
             continue
-        rows.append(tuple(cell.strip() for cell in line.split("|") if cell))
+        rows.append(
+            [numeric_cell("" if cell.strip() == "NULL" else cell.strip()) for cell in text.split("|")]
+        )
     return sorted(rows)
 
 
-for number in range(1, 23):
-    sql = QUERIES[number].sql
-    local = subprocess.run(
-        ["./target/debug/pylon", sql], text=True, capture_output=True, timeout=300
-    )
-    distributed = subprocess.run(
-        ["./target/debug/pylon", "--remote", sql],
+def run_pylon(*arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["./target/debug/pylon", *arguments],
         text=True,
         capture_output=True,
         timeout=300,
     )
+
+
+connection = duckdb.connect()
+for table in TABLE_NAMES:
+    glob = str(data_dir / table / "*.parquet").replace("'", "''")
+    connection.execute(
+        f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_parquet('{glob}')"
+    )
+
+for number in range(1, 23):
+    sql = QUERIES[number].sql
+    local = run_pylon(sql)
+    distributed = run_pylon("--remote", sql)
+    local_rows = pylon_rows(local.stdout)
+    distributed_rows = pylon_rows(distributed.stdout)
+    oracle_rows = sorted(normalized_rows(connection.execute(sql).fetchall()))
+    local_matches_oracle = compare_rows(local_rows, oracle_rows)
+    distributed_matches_oracle = compare_rows(distributed_rows, oracle_rows)
     if (
         local.returncode != 0
         or distributed.returncode != 0
-        or rendered_rows(local.stdout) != rendered_rows(distributed.stdout)
+        or not local_matches_oracle
+        or not distributed_matches_oracle
+        or local_rows != distributed_rows
     ):
         failed.append(number)
         print(f"Q{number}: FAIL")
@@ -129,20 +154,48 @@ for number in range(1, 23):
         print(f"  distributed exit: {distributed.returncode}")
         if distributed.stderr:
             print(f"  distributed error: {distributed.stderr.strip()}")
+        print(f"  local matches duckdb: {local_matches_oracle}")
+        print(f"  distributed matches duckdb: {distributed_matches_oracle}")
+        print(f"  local matches distributed: {local_rows == distributed_rows}")
+        print(f"  duckdb rows={len(oracle_rows)}")
     else:
         print(f"Q{number}: PASS")
-        values = []
-        for _ in range(runs):
-            start = time.perf_counter_ns()
-            subprocess.run(
-                ["./target/debug/pylon", "--remote", sql],
-                stdout=subprocess.DEVNULL,
-                check=True,
-                timeout=300,
-            )
-            values.append((time.perf_counter_ns() - start) / 1_000_000)
-        with benchmark_path.open("a", encoding="utf-8") as benchmark:
-            benchmark.write("".join(f"{number}\t{value:.3f}\n" for value in values))
+        for topology, prefix in (("local", ()), ("distributed", ("--remote",))):
+            values = []
+            for _ in range(runs):
+                start = time.perf_counter_ns()
+                run_pylon(*prefix, sql)
+                values.append((time.perf_counter_ns() - start) / 1_000_000)
+            with benchmark_path.open("a", encoding="utf-8") as benchmark:
+                benchmark.write(
+                    "".join(f"{topology}\t{number}\t{value:.3f}\n" for value in values)
+                )
+
+unreachable = subprocess.run(
+    ["./target/debug/pylon", "--remote", "SELECT 1"],
+    text=True,
+    capture_output=True,
+    timeout=30,
+    env={
+        **os.environ,
+        "PYLON_WORKERS": "127.0.0.1:1",
+        "PYLON_DATA_DIR": str(data_dir),
+    },
+)
+if unreachable.returncode == 0 or not unreachable.stderr.strip():
+    failed.append("unreachable-worker")
+    print("worker-unreachable: FAIL")
+else:
+    print("worker-unreachable: PASS")
+
+join_error = run_pylon(
+    "SELECT n.n_name FROM nation JOIN region ON n_nationkey = r_name"
+)
+if join_error.returncode == 0 or not join_error.stderr.strip():
+    failed.append("join-type-error")
+    print("join-type-error: FAIL")
+else:
+    print("join-type-error: PASS")
 
 if failed:
     raise SystemExit(1)
@@ -157,13 +210,14 @@ import statistics
 import subprocess
 import sys
 
+import duckdb
 from tpch_queries import QUERIES
 
 scale, workers, runs, benchmark_path, output_path = sys.argv[1:]
-samples: dict[int, list[float]] = {}
+samples: dict[tuple[str, int], list[float]] = {}
 for line in pathlib.Path(benchmark_path).read_text(encoding="utf-8").splitlines():
-    number, elapsed = line.split("\t")
-    samples.setdefault(int(number), []).append(float(elapsed))
+    topology, number, elapsed = line.split("\t")
+    samples.setdefault((topology, int(number)), []).append(float(elapsed))
 
 
 def version(command: list[str]) -> str:
@@ -190,17 +244,23 @@ lines = [
     f"- Host: {platform.platform()}",
     f"- CPU: {cpu_label}",
     f"- Rust: {version(['rustc', '--version'])}",
-    f"- Checks: Q1-Q22 local vs distributed semantic row match",
+    f"- DuckDB: {duckdb.__version__}",
+    "- Checks: Q1-Q22 local vs distributed vs DuckDB semantic row match; "
+    "NULL semantics via Q13/Q22; join type errors and unreachable workers fail visibly; "
+    "exchange memory limit is covered by a workspace test",
     "",
-    "| Query | Description | Mean (ms) | Median (ms) | Min (ms) | Max (ms) | Samples |",
-    "|---|---|---:|---:|---:|---:|---:|",
+    "| Topology | Query | Description | Mean (ms) | Median (ms) | Min (ms) | Max (ms) | Samples |",
+    "|---|---|---|---:|---:|---:|---:|---:|",
 ]
-for number in range(1, 23):
-    values = samples[number]
-    lines.append(
-        f"| Q{number} | {QUERIES[number].description} | {statistics.fmean(values):.3f} | "
-        f"{statistics.median(values):.3f} | {min(values):.3f} | {max(values):.3f} | {len(values)} |"
-    )
+for topology in ("local", "distributed"):
+    topology_label = topology if topology == "local" else f"{workers}W"
+    for number in range(1, 23):
+        values = samples[(topology, number)]
+        lines.append(
+            f"| {topology_label} | Q{number} | {QUERIES[number].description} | "
+            f"{statistics.fmean(values):.3f} | {statistics.median(values):.3f} | "
+            f"{min(values):.3f} | {max(values):.3f} | {len(values)} |"
+        )
 report = "\n".join(lines) + "\n"
 if output_path:
     destination = pathlib.Path(output_path)

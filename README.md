@@ -70,7 +70,9 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
   对拍 DuckDB，加自建套件覆盖其余 SQL 面。
 - **M2 分布式骨架**：coordinator + worker，hash 分区聚合经 Arrow Flight P2P
   shuffle。
-- **M3 JOIN**：hash join build/probe 两段式 pipeline。验收：TPC-H 22 条全通。
+- **M3 JOIN（已完成）**：单机与分布式 hash join build/probe 两段式 pipeline。
+  验收：TPC-H 22 条在单机、2 worker 与 DuckDB 三方语义对拍全通，并记录
+  local/2W 参考基线。
 - **M4 容错与弹性**：查询级任务重派、扩缩容。
 - 条件触发：写路径（append INSERT 及后续 DML），随 iceberg-rust 上游成熟度解禁。
 
@@ -222,8 +224,9 @@ GROUP BY 走 partial → hash shuffle（Arrow Flight DoExchange）→ final merg
 ### M3 分布式 JOIN 验收（Issue #33）
 
 M3 验收使用本地 Parquet 目录（无需 Docker/Iceberg 环境），一键生成确定性
-TPC-H SF1 形态的 8 张表、启动静态 worker 拓扑，对拍 Q1–Q22 的 local 与
-distributed 行集合，并输出每条查询的延迟参考基线：
+TPC-H 形态的 8 张表、启动静态 worker 拓扑，对拍 Q1–Q22 的 local、distributed
+与 DuckDB 行集合，并输出 local/2W 每条查询的延迟参考基线。验收还包含 NULL
+语义、JOIN 类型错误、worker 不可达和 exchange 内存限制语义：
 
 ```bash
 # 2 worker 拓扑（默认），基线写入 docs/benchmarks/m3-sf1.md
@@ -233,3 +236,7 @@ bash scripts/run_m3_acceptance.sh --workers 2 --output docs/benchmarks/m3-sf1.md
 PYLON_M3_PORT_START=51000 PYLON_M3_KEEP_DATA=1 \
   bash scripts/run_m3_acceptance.sh --workers 2
 ```
+
+默认规模为 `1`，可用 `PYLON_TPCH_SCALE_FACTOR` 覆盖。结果中的数值行
+先做 decimal/浮点归一化，再按 SQL 语义比较行集合；因此 `ORDER BY` 键相同
+时的稳定顺序差异不会误报。
