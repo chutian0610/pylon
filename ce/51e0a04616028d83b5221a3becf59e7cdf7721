@@ -1,0 +1,63 @@
+crates/pylon-plan/src/lib.rs
+  s_b5696480764257::t_59b08f46908a97 885-887
+  s_b5696480764257::t_ad458019a8fd09 964-966
+  s_b5696480764257::t_085d8d6be55d05 421-424
+  s_b5696480764257::t_2e196cc8cc011c 501-503
+  s_b5696480764257::t_c40f86025337bb 460-464
+  s_b5696480764257::t_083d5480589d06 399-401,447,451-459,465
+crates/pylon-exec/src/lib.rs
+  s_b5696480764257::t_8689450ae4c8b2 1610,1649
+  s_b5696480764257::t_76e2c46429b16c 1545-1548
+  s_b5696480764257::t_5f794f5fb931fb 1609,1611-1647
+  s_b5696480764257::t_122c3e1539cfca 1648,1650-1656
+scripts/tpch_queries.py
+  s_b5696480764257::t_3bd15304f97f1c 363
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "ce51e0a04616028d83b5221a3becf59e7cdf7721",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_083d5480589d06": 18,
+    "t_085d8d6be55d05": 18,
+    "t_122c3e1539cfca": 18,
+    "t_165ece4f7ad199": 18,
+    "t_1a41dccde71135": 18,
+    "t_2e196cc8cc011c": 18,
+    "t_2ef1bbc14fd3a2": 18,
+    "t_3bd15304f97f1c": 18,
+    "t_4c1a3a83211c6e": 18,
+    "t_5831273d67df96": 18,
+    "t_59b08f46908a97": 18,
+    "t_5daf99dd27e4df": 18,
+    "t_5f794f5fb931fb": 18,
+    "t_6a62063385f5d1": 18,
+    "t_71f8efbd683d18": 18,
+    "t_76e2c46429b16c": 18,
+    "t_8689450ae4c8b2": 18,
+    "t_a657d324c1b881": 18,
+    "t_abd6454ddf54ff": 18,
+    "t_ad458019a8fd09": 18,
+    "t_b1d9532e77627b": 18,
+    "t_c40f86025337bb": 18,
+    "t_d71195b4a09313": 18,
+    "t_d80130bfd1b05c": 18,
+    "t_e133c2e413b175": 18,
+    "t_ea2624d18a7a69": 18,
+    "t_f262d00c1ce30b": 18,
+    "t_f4105a54d71216": 18,
+    "t_fc287cdf14a434": 18,
+    "t_fc9456f23438b6": 18
+  }
+}
