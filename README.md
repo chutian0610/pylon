@@ -81,7 +81,8 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
   见 ADR-0009）。
 - 不使用 DataFusion 运行时；UPDATE / DELETE / MERGE INTO / CTAS 不在当前范围。
 - 分布式 JOIN 支持链式 hash join 与 JOIN 后过滤/投影/聚合/HAVING/排序/LIMIT；
-  子查询物化和 DISTINCT 聚合目前仅单机执行，远程 fragment 会明确拒绝。
+  无关联子查询会在 coordinator 侧先物化；关联子查询和 DISTINCT 聚合目前仅
+  单机执行，远程 fragment 会明确拒绝。
 
 ## 快速上手
 
@@ -217,3 +218,18 @@ PYLON_WORKERS=127.0.0.1:50051,127.0.0.1:50052 \
 `PYLON_WORKERS` 配置 1 个 worker 时查询走远程扫描路径；配置 2 个及以上时
 GROUP BY 走 partial → hash shuffle（Arrow Flight DoExchange）→ final merge
 路径。worker 不可达时返回用户可见错误（`--check-workers` 或查询时均可触发）。
+
+### M3 分布式 JOIN 验收（Issue #33）
+
+M3 验收使用本地 Parquet 目录（无需 Docker/Iceberg 环境），一键生成确定性
+TPC-H SF1 形态的 8 张表、启动静态 worker 拓扑，对拍 Q1–Q22 的 local 与
+distributed 行集合，并输出每条查询的延迟参考基线：
+
+```bash
+# 2 worker 拓扑（默认），基线写入 docs/benchmarks/m3-sf1.md
+bash scripts/run_m3_acceptance.sh --workers 2 --output docs/benchmarks/m3-sf1.md
+
+# 固定端口并保留数据目录
+PYLON_M3_PORT_START=51000 PYLON_M3_KEEP_DATA=1 \
+  bash scripts/run_m3_acceptance.sh --workers 2
+```
