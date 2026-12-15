@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic TPC-H SF1-shaped tables into Lakekeeper."""
+"""Generate deterministic TPC-H-shaped tables into Lakekeeper or local Parquet."""
 
 from __future__ import annotations
 
