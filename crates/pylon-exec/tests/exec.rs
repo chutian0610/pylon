@@ -815,6 +815,40 @@ fn extract_substr_and_count_distinct_execute() {
 }
 
 #[test]
+fn partial_count_distinct_merges_exact_sets() {
+    let (_dir, format) = fixture();
+    let mut first_shard = plan("SELECT COUNT(DISTINCT a) FROM t", &format).unwrap();
+    let second_shard = plan("SELECT COUNT(DISTINCT a) FROM t", &format).unwrap();
+    let spec = first_shard.aggregate.clone().unwrap();
+    assert!(spec.aggs[0].distinct);
+    assert_eq!(
+        pylon_exec::partial_aggregate_schema(&spec)
+            .field(0)
+            .data_type(),
+        &DataType::Binary
+    );
+    first_shard.scan.splits.truncate(1);
+    let mut second_shard = second_shard;
+    second_shard.scan.splits.truncate(1);
+
+    let mut batches =
+        pylon_exec::execute_partial_aggregate(first_shard, &spec, &PipelineDriver::default())
+            .unwrap();
+    batches.extend(
+        pylon_exec::execute_partial_aggregate(second_shard, &spec, &PipelineDriver::default())
+            .unwrap(),
+    );
+    let result = pylon_exec::merge_partial_aggregate(&spec, batches).unwrap();
+    let batch = concat_batches(&result[0].schema(), &result).unwrap();
+    let counts = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(counts.value(0), 2500);
+}
+
+#[test]
 fn scalar_and_in_subqueries_execute() {
     let (_dir, format) = language_fixture();
     let sql = "SELECT id - (SELECT MIN(id) FROM language_values) AS offset \
