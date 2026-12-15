@@ -1,0 +1,33 @@
+crates/pylon-distributed/src/lib.rs
+  s_b5696480764257::t_ce56a799abff13 1490,1551-1560
+  s_b5696480764257::t_90ee61d76d0696 70-71,313,365,1129-1134,1457-1459
+  s_b5696480764257::t_1eb1fb99eff4f8 1146,1148-1167
+  s_b5696480764257::t_e1a24116739d1a 135
+  s_b5696480764257::t_a60a6d0b7e51ec 1561
+crates/pylon-distributed/tests/distributed_subquery_distinct.rs
+  s_b5696480764257::t_031603cb449f6e 145
+  s_b5696480764257::t_136f75246d271c 137-143
+  s_b5696480764257::t_90ee61d76d0696 174-175
+  s_b5696480764257::t_5885007491801a 96-100
+  s_b5696480764257::t_a6cfdad60bfc8d 7
+  s_b5696480764257::t_c6d96e92b8eb8f 170-173
+  s_b5696480764257::t_06fd5c942f5099 46-50,53,56,123-126,161-164
+  s_b5696480764257::t_d0652b6d7e678f 1-6,8-45,51-52,54-55,57-95,101-122,127-136,144,146-160,165-169,176-179,183-185
+  s_b5696480764257::t_45c7c2f0b298ea 180-182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "57e843d4135de36a375f7168e6a46f780fef79dd",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  }
+}
