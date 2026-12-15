@@ -1,0 +1,25 @@
+crates/pylon-distributed/tests/distributed_subquery_distinct.rs
+  s_b5696480764257::t_9b3aa3c07db9bf 225
+  s_b5696480764257::t_61c105f8ca4cba 3-4,64-102,194-209,215-224,226-227
+  s_b5696480764257::t_485f064f750f4f 228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "02e9c5cd93f21a3c35f9d4e014963fd8c3d14837",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_61c105f8ca4cba": 36,
+    "t_9b3aa3c07db9bf": 36
+  }
+}
