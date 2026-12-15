@@ -226,7 +226,8 @@ GROUP BY 走 partial → hash shuffle（Arrow Flight DoExchange）→ final merg
 M3 验收使用本地 Parquet 目录（无需 Docker/Iceberg 环境），一键生成确定性
 TPC-H 形态的 8 张表、启动静态 worker 拓扑，对拍 Q1–Q22 的 local、distributed
 与 DuckDB 行集合，并输出 local/2W 每条查询的延迟参考基线。验收还包含 NULL
-语义、JOIN 类型错误、worker 不可达和 exchange 内存限制语义：
+语义、JOIN 类型错误、worker 不可达和 exchange 内存限制语义。local 与
+distributed 在归一化后精确比较行集合；两者分别与 DuckDB 做数值容差比较：
 
 ```bash
 # 2 worker 拓扑（默认），基线写入 docs/benchmarks/m3-sf1.md

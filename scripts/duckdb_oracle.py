@@ -179,6 +179,14 @@ def create_views(catalog, connection) -> None:
         connection.execute(f"CREATE OR REPLACE VIEW {name} AS SELECT * FROM read_parquet([{', '.join(files)}])")
 
 
+def parse_pylon_rows(stdout: str) -> list[list[str]]:
+    return [
+        [cell.strip() for cell in text.split("|")]
+        for line in stdout.splitlines()[2:]
+        if (text := line.strip()) and not text.startswith("(")
+    ]
+
+
 def run_pylon(sql: str) -> list:
     result = subprocess.run(
         ["./target/debug/pylon", sql],
@@ -187,12 +195,7 @@ def run_pylon(sql: str) -> list:
         text=True,
         env={**os.environ, **PYLON_ENV},
     )
-    body = result.stdout.splitlines()[2:]
-    return [
-        [cell.strip() for cell in text.split("|")]
-        for line in body
-        if (text := line.strip()) and not text.startswith("(")
-    ]
+    return parse_pylon_rows(result.stdout)
 
 
 def _pylon_language_result(sql: str, data_dir: str) -> PylonLanguageResult:

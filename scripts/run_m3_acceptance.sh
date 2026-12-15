@@ -92,7 +92,12 @@ import sys
 import time
 
 import duckdb
-from duckdb_oracle import compare_rows, normalized_rows, numeric_cell
+from duckdb_oracle import (
+    compare_rows,
+    normalize_engine_rows,
+    normalized_rows,
+    parse_pylon_rows,
+)
 from tpch_queries import QUERIES, TABLE_NAMES
 
 result_path = pathlib.Path(sys.argv[1])
@@ -100,18 +105,6 @@ benchmark_path = pathlib.Path(sys.argv[2])
 data_dir = pathlib.Path(sys.argv[3])
 runs = int(sys.argv[4])
 failed = []
-
-
-def pylon_rows(stdout: str) -> list[list[str]]:
-    rows = []
-    for line in stdout.splitlines()[2:]:
-        text = line.strip()
-        if not text or set(text) == {"-"} or text.startswith("("):
-            continue
-        rows.append(
-            [numeric_cell("" if cell.strip() == "NULL" else cell.strip()) for cell in text.split("|")]
-        )
-    return sorted(rows)
 
 
 def run_pylon(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -134,8 +127,8 @@ for number in range(1, 23):
     sql = QUERIES[number].sql
     local = run_pylon(sql)
     distributed = run_pylon("--remote", sql)
-    local_rows = pylon_rows(local.stdout)
-    distributed_rows = pylon_rows(distributed.stdout)
+    local_rows = sorted(normalize_engine_rows(parse_pylon_rows(local.stdout)))
+    distributed_rows = sorted(normalize_engine_rows(parse_pylon_rows(distributed.stdout)))
     oracle_rows = sorted(normalized_rows(connection.execute(sql).fetchall()))
     local_matches_oracle = compare_rows(local_rows, oracle_rows)
     distributed_matches_oracle = compare_rows(distributed_rows, oracle_rows)
@@ -185,13 +178,19 @@ unreachable = subprocess.run(
 if unreachable.returncode == 0 or not unreachable.stderr.strip():
     failed.append("unreachable-worker")
     print("worker-unreachable: FAIL")
+elif "worker 127.0.0.1:1 is unreachable" not in unreachable.stderr:
+    failed.append("unreachable-worker")
+    print("worker-unreachable: FAIL")
 else:
     print("worker-unreachable: PASS")
 
 join_error = run_pylon(
     "SELECT n.n_name FROM nation JOIN region ON n_nationkey = r_name"
 )
-if join_error.returncode == 0 or not join_error.stderr.strip():
+if (
+    join_error.returncode == 0
+    or "cannot compare Int64 with Utf8" not in join_error.stderr
+):
     failed.append("join-type-error")
     print("join-type-error: FAIL")
 else:
@@ -246,8 +245,9 @@ lines = [
     f"- Rust: {version(['rustc', '--version'])}",
     f"- DuckDB: {duckdb.__version__}",
     "- Checks: Q1-Q22 local vs distributed vs DuckDB semantic row match; "
-    "NULL semantics via Q13/Q22; join type errors and unreachable workers fail visibly; "
+    "NULL semantics via Q13/Q22; exact join-type and unreachable-worker messages; "
     "exchange memory limit is covered by a workspace test",
+    "- Acceptance result: Q1-Q22 PASS; worker-unreachable PASS; join-type-error PASS",
     "",
     "| Topology | Query | Description | Mean (ms) | Median (ms) | Min (ms) | Max (ms) | Samples |",
     "|---|---|---|---:|---:|---:|---:|---:|",

@@ -8,7 +8,8 @@
 - CPU: Apple M5 Pro
 - Rust: rustc 1.100.1 (20ddd0171 2026-11-25)
 - DuckDB: 2.0.1
-- Checks: Q1-Q22 local vs distributed vs DuckDB semantic row match; NULL semantics via Q13/Q22; join type errors and unreachable workers fail visibly; exchange memory limit is covered by a workspace test
+- Checks: Q1-Q22 local vs distributed vs DuckDB semantic row match; NULL semantics via Q13/Q22; exact join-type and unreachable-worker messages; exchange memory limit is covered by a workspace test
+- Acceptance result: Q1-Q22 PASS; worker-unreachable PASS; join-type-error PASS
 
 | Topology | Query | Description | Mean (ms) | Median (ms) | Min (ms) | Max (ms) | Samples |
 |---|---|---|---:|---:|---:|---:|---:|
