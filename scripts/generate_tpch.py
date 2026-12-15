@@ -7,8 +7,10 @@ import argparse
 import datetime as dt
 import os
 from decimal import Decimal
+from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 from pyiceberg.catalog import load_catalog
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.schema import Schema
@@ -263,16 +265,16 @@ def lineitem_schema() -> Schema:
 TPCH_SCHEMAS.update(build_tpch_schemas())
 
 
-def generate(scale_factor: int) -> dict[str, list]:
+def generate(scale_factor: float) -> dict[str, list]:
     ship_base = dt.date(1992, 1, 1)
     region_keys = list(range(5))
     nation_keys = list(range(25))
-    supplier_rows = 10_000 * scale_factor
-    customer_rows = 150_000 * scale_factor
-    part_rows = 600_000 * scale_factor
-    partsupp_rows = 800_000 * scale_factor
-    order_rows = 1_500_000 * scale_factor
-    lineitem_rows = 600_000 * scale_factor
+    supplier_rows = int(10_000 * scale_factor)
+    customer_rows = int(150_000 * scale_factor)
+    part_rows = int(600_000 * scale_factor)
+    partsupp_rows = int(800_000 * scale_factor)
+    order_rows = int(1_500_000 * scale_factor)
+    lineitem_rows = int(600_000 * scale_factor)
 
     supplier_keys = list(range(1, supplier_rows + 1))
     customer_keys = list(range(1, customer_rows + 1))
@@ -389,13 +391,13 @@ def generate(scale_factor: int) -> dict[str, list]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scale-factor", type=int, default=1)
+    parser.add_argument("--scale-factor", type=float, default=1)
+    parser.add_argument(
+        "--parquet-output",
+        help="write deterministic tables as local Parquet instead of Iceberg",
+    )
+    parser.add_argument("--files", type=int, default=4, help="Parquet files per table")
     args = parser.parse_args()
-    catalog = load_catalog("pylon", **catalog_properties())
-    try:
-        catalog.create_namespace("pylon")
-    except Exception:
-        pass
     tables = generate(args.scale_factor)
     schemas = {
         "region": region_schema(),
@@ -407,6 +409,44 @@ def main() -> None:
         "orders": orders_schema(),
         "lineitem": lineitem_schema(),
     }
+    if args.parquet_output:
+        output = Path(args.parquet_output)
+        output.mkdir(parents=True, exist_ok=True)
+        for name in TABLE_NAMES:
+            arrow_schema = pa.schema(
+                [
+                    pa.field(
+                        field.name,
+                        pa.utf8() if field.type == pa.large_utf8() else field.type,
+                        nullable=field.nullable,
+                    )
+                    for field in schema_to_pyarrow(schemas[name], include_field_ids=False)
+                ]
+            )
+            table_dir = output / name
+            table_dir.mkdir(parents=True, exist_ok=True)
+            total_rows = len(tables[name][0])
+            rows_per_file = (total_rows + args.files - 1) // args.files
+            written = 0
+            for file_index in range(args.files):
+                start = file_index * rows_per_file
+                stop = min(start + rows_per_file, total_rows)
+                table = pa.Table.from_arrays(
+                    [
+                        pa.array(values[start:stop], type=field.type)
+                        for field, values in zip(arrow_schema, tables[name])
+                    ],
+                    schema=arrow_schema,
+                )
+                pq.write_table(table, table_dir / f"part-{file_index}.parquet")
+                written += table.num_rows
+            print(f"{name}: {written} rows across {args.files} files")
+        return
+    catalog = load_catalog("pylon", **catalog_properties())
+    try:
+        catalog.create_namespace("pylon")
+    except Exception:
+        pass
     for name in TABLE_NAMES:
         write_table(catalog, name, schemas[name], tables[name])
 

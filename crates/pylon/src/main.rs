@@ -142,11 +142,7 @@ fn main() -> ExitCode {
                 }
             })?;
             let endpoints = pylon_distributed::check_topology(&workers).await?;
-            if endpoints.len() == 1 {
-                pylon_distributed::run_remote_query(&endpoints[0], sql, format.as_ref()).await
-            } else {
-                pylon_distributed::run_distributed_query(&endpoints, sql, format.as_ref()).await
-            }
+            pylon_distributed::run_distributed_query(&endpoints, sql, format.as_ref()).await
         });
         return match result {
             Ok(result) => print_query_result(result),

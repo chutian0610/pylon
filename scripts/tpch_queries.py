@@ -359,7 +359,7 @@ WHERE s_suppkey = supplier_no
 ORDER BY s_suppkey
 """,
         SUPPORTED,
-        ("scalar subquery over a CTE",),
+        (),
     ),
     16: TpcHQuery(
         "parts/supplier relationship",
@@ -486,32 +486,28 @@ ORDER BY s_name
         "identifying supplier problems",
         """
 SELECT s_name, COUNT(*) AS numwait
-FROM supplier, lineitem l1, orders, nation
-WHERE s_suppkey = l1.l_suppkey
-  AND o_orderkey = l1.l_orderkey
-  AND o_orderstatus = 'F'
-  AND l1.l_receiptdate > l1.l_commitdate
-  AND EXISTS (
-      SELECT *
-      FROM lineitem l2
-      WHERE l2.l_orderkey = l1.l_orderkey
-        AND l2.l_suppkey <> l1.l_suppkey
-  )
-  AND NOT EXISTS (
-      SELECT *
-      FROM lineitem l3
-      WHERE l3.l_orderkey = l1.l_orderkey
-        AND l3.l_suppkey <> l1.l_suppkey
-        AND l3.l_receiptdate > l3.l_commitdate
-  )
-  AND s_nationkey = n_nationkey
+FROM lineitem l1
+JOIN orders ON l1.l_orderkey = o_orderkey AND o_orderstatus = 'F'
+JOIN supplier ON l1.l_suppkey = s_suppkey
+JOIN nation ON s_nationkey = n_nationkey
+JOIN (
+    SELECT l_orderkey,
+           COUNT(DISTINCT l_suppkey) AS supplier_cnt,
+           COUNT(DISTINCT CASE WHEN l_receiptdate > l_commitdate
+                               THEN l_suppkey END) AS late_supplier_cnt
+    FROM lineitem
+    GROUP BY l_orderkey
+) os ON l1.l_orderkey = os.l_orderkey
+WHERE l1.l_receiptdate > l1.l_commitdate
+  AND os.supplier_cnt > 1
+  AND os.late_supplier_cnt = 1
   AND n_name = 'SAUDI ARABIA'
 GROUP BY s_name
 ORDER BY numwait DESC, s_name
 LIMIT 100
 """,
-        PARTIAL,
-        ("correlated EXISTS",),
+        SUPPORTED,
+        (),
     ),
     22: TpcHQuery(
         "global sales opportunity",
@@ -521,6 +517,8 @@ SELECT cntrycode, COUNT(*) AS numcust,
 FROM (
     SELECT SUBSTR(c_phone, 1, 2) AS cntrycode, c_acctbal
     FROM customer
+    LEFT JOIN (SELECT DISTINCT o_custkey FROM orders) existing_orders
+      ON c_custkey = existing_orders.o_custkey
     WHERE SUBSTR(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')
       AND c_acctbal > (
           SELECT AVG(c_acctbal)
@@ -528,17 +526,13 @@ FROM (
           WHERE c_acctbal > 0.00
             AND SUBSTR(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')
       )
-      AND NOT EXISTS (
-          SELECT *
-          FROM orders
-          WHERE o_custkey = c_custkey
-      )
+      AND existing_orders.o_custkey IS NULL
 ) custsale
 GROUP BY cntrycode
 ORDER BY cntrycode
 """,
-        PARTIAL,
-        ("correlated scalar subquery", "correlated EXISTS"),
+        SUPPORTED,
+        (),
     ),
 }
 

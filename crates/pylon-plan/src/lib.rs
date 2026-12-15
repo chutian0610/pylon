@@ -924,6 +924,15 @@ fn physical_scan(
         .into_iter()
         .map(|predicate| Operator::Filter { predicate })
         .collect();
+    if aggregate.is_some()
+        && pre_aggregate.is_none()
+        && let Some((exprs, projection_schema)) = &pre_aggregate_projection
+    {
+        ops.push(Operator::Project {
+            exprs: exprs.clone(),
+            schema: projection_schema.clone(),
+        });
+    }
     let mut post_aggregate_projection = None;
 
     let output_schema = match &project {

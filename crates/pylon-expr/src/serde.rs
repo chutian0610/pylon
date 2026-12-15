@@ -39,7 +39,7 @@ pub enum WireScalar {
     Null(WireDataType),
     Int64(i64),
     Float64(f64),
-    Decimal(i128, u8, i8),
+    Decimal(String, u8, i8),
     Utf8(String),
     Boolean(bool),
     Date32(i32),
@@ -62,7 +62,9 @@ impl TryFrom<&Scalar> for WireScalar {
             Scalar::Null(data_type) => Self::Null(WireDataType::try_from(data_type)?),
             Scalar::Int64(value) => Self::Int64(*value),
             Scalar::Float64(value) => Self::Float64(*value),
-            Scalar::Decimal(value, precision, scale) => Self::Decimal(*value, *precision, *scale),
+            Scalar::Decimal(value, precision, scale) => {
+                Self::Decimal(value.to_string(), *precision, *scale)
+            }
             Scalar::Utf8(value) => Self::Utf8(value.clone()),
             Scalar::Boolean(value) => Self::Boolean(*value),
             Scalar::Date32(value) => Self::Date32(*value),
@@ -87,9 +89,15 @@ impl TryFrom<WireScalar> for Scalar {
             WireScalar::Null(data_type) => Scalar::Null(DataType::try_from(data_type)?),
             WireScalar::Int64(value) => Scalar::Int64(value),
             WireScalar::Float64(value) => Scalar::Float64(value),
-            WireScalar::Decimal(value, precision, scale) => {
-                Scalar::Decimal(value, precision, scale)
-            }
+            WireScalar::Decimal(value, precision, scale) => Scalar::Decimal(
+                value.parse().map_err(|source| {
+                    arrow::error::ArrowError::InvalidArgumentError(format!(
+                        "invalid decimal wire value {value}: {source}"
+                    ))
+                })?,
+                precision,
+                scale,
+            ),
             WireScalar::Utf8(value) => Scalar::Utf8(value),
             WireScalar::Boolean(value) => Scalar::Boolean(value),
             WireScalar::Date32(value) => Scalar::Date32(value),

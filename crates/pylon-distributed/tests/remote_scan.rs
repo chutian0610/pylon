@@ -8,6 +8,8 @@ use parquet::arrow::ArrowWriter;
 use pylon_distributed::{
     decode_fragment, encode_fragment, execute_fragment, run_remote_scan, serve_worker,
 };
+use pylon_expr::Scalar;
+use pylon_expr::serde::WireScalar;
 use tokio::task::JoinHandle;
 
 async fn start_worker(endpoint: String, data_dir: PathBuf) -> JoinHandle<()> {
@@ -192,4 +194,39 @@ fn hash_partition_is_stable_and_complete() {
         let b_rows: Vec<usize> = b.iter().map(|batch| batch.num_rows()).collect();
         assert_eq!(a_rows, b_rows);
     }
+}
+
+#[test]
+fn hash_partition_preserves_all_rows_for_empty_group_key() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5]))],
+    )
+    .unwrap();
+
+    let partitions = pylon_distributed::hash_partition_batches(&[batch], 0, 2).unwrap();
+    assert_eq!(partitions.len(), 2);
+    let total: usize = partitions
+        .iter()
+        .map(|partition| {
+            partition
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum::<usize>()
+        })
+        .sum();
+    assert_eq!(total, 5);
+}
+
+#[test]
+fn decimal_scalar_survives_json_wire_roundtrip() {
+    let scalar = Scalar::Decimal(-12345678901234567890123456789012345678, 38, 6);
+    let wire = WireScalar::try_from(&scalar).unwrap();
+    let decoded: WireScalar = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+    assert_eq!(Scalar::try_from(decoded).unwrap(), scalar);
 }
