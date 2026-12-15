@@ -1,0 +1,42 @@
+.github/workflows/ci.yml
+  s_b5696480764257::t_e5acb27901ec5d 20-26
+ruff.toml
+  s_b5696480764257::t_1293d0cfd6364b 1-17
+scripts/check_python.sh
+  s_b5696480764257::t_e5acb27901ec5d 1-8
+scripts/generate_sf1_parquet.py
+  s_b5696480764257::t_deb0cf06745035 37
+scripts/generate_tpch.py
+  s_b5696480764257::t_deb0cf06745035 33-57,61-85,100-101,107,151,280,282,285,309,319,329,368,373
+scripts/duckdb_oracle.py
+  s_b5696480764257::t_deb0cf06745035 179,247,282,299,303
+  s_b5696480764257::t_5c2507eff4601f 9-10,12,17,25
+README.md
+  s_b5696480764257::t_e5acb27901ec5d 101
+scripts/test_duckdb_oracle.py
+  s_b5696480764257::t_deb0cf06745035 30,106-115
+  s_b5696480764257::t_5c2507eff4601f 17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "a25dde03486abd34b8e13ecc7c022d2b6f7c17b4",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1293d0cfd6364b": 15,
+    "t_2e8badde011070": 15,
+    "t_5c2507eff4601f": 15,
+    "t_deb0cf06745035": 15,
+    "t_e5acb27901ec5d": 15
+  }
+}
