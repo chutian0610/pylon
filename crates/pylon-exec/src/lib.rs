@@ -1178,10 +1178,6 @@ impl PipelineDriver {
             current.push(empty_batch(first_stage.spec.schema.clone())?);
         }
         for stage in &pipeline.join_stages {
-            let build_scan = stage
-                .build_scan
-                .as_ref()
-                .ok_or_else(|| ExecError::Internal("join build scan missing".into()))?;
             let build_schema = stage
                 .build_schema
                 .clone()
@@ -1189,6 +1185,10 @@ impl PipelineDriver {
             let build_batches = if let Some(build_pipeline) = &stage.build_pipeline {
                 self.run(build_pipeline)?
             } else {
+                let build_scan = stage
+                    .build_scan
+                    .as_ref()
+                    .ok_or_else(|| ExecError::Internal("join build scan missing".into()))?;
                 self.collect_build_batches(&build_scan.splits)?
             };
             let state = Arc::new(HashJoinState::new(

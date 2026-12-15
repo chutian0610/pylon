@@ -165,7 +165,7 @@ def compare_rows(engine: list[list[str]], oracle: list[list[str]]) -> bool:
 
 
 def normalize_engine_rows(rows: list[list[str]]) -> list[list[str]]:
-    return [[numeric_cell(value) for value in row] for row in rows]
+    return [[numeric_cell("" if value == "NULL" else value) for value in row] for row in rows]
 
 
 def create_views(catalog, connection) -> None:

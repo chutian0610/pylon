@@ -36,6 +36,17 @@ pub(crate) enum SubqueryValue {
 
 thread_local! {
     static SUBQUERY_PLANS: RefCell<Vec<SubqueryLogicalPlan>> = const { RefCell::new(Vec::new()) };
+    static CURRENT_CTES: RefCell<BTreeMap<String, LogicalPlan>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+struct CteScopeGuard(Option<BTreeMap<String, LogicalPlan>>);
+
+impl Drop for CteScopeGuard {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0.take() {
+            CURRENT_CTES.with_borrow_mut(|current| *current = saved);
+        }
+    }
 }
 
 /// 查询 lowering 入口（语句分派在 [`crate::plan_inner`]，SHOW/DESCRIBE 不走到这）。
@@ -44,7 +55,7 @@ pub(crate) fn lower(
     format: &dyn TableFormat,
 ) -> Result<BoundLogicalPlan, PlanError> {
     clear_subquery_plans();
-    let logical = lower_query(query, format, BTreeMap::new())?;
+    let logical = lower_query(query, format, CURRENT_CTES.with_borrow(|c| c.clone()))?;
     Ok(BoundLogicalPlan {
         logical,
         subqueries: take_subquery_plans(),
@@ -61,7 +72,7 @@ fn take_subquery_plans() -> Vec<SubqueryLogicalPlan> {
 
 fn lower_exists_subquery(query: &Query, format: &dyn TableFormat) -> Result<SharedBool, PlanError> {
     let value = SharedBool::new(false);
-    let logical = lower_query(query, format, BTreeMap::new())?;
+    let logical = lower_query(query, format, CURRENT_CTES.with_borrow(|c| c.clone()))?;
     let children = take_subquery_plans();
     let plan = SubqueryLogicalPlan {
         value: SubqueryValue::Bool(value.clone()),
@@ -76,7 +87,7 @@ fn lower_scalar_subquery(
     query: &Query,
     format: &dyn TableFormat,
 ) -> Result<(SharedScalar, DataType), PlanError> {
-    let logical = lower_query(query, format, BTreeMap::new())?;
+    let logical = lower_query(query, format, CURRENT_CTES.with_borrow(|c| c.clone()))?;
     let schema = logical.schema();
     if schema.fields().len() != 1 {
         return Err(PlanError::Bind {
@@ -97,7 +108,7 @@ fn lower_scalar_subquery(
 }
 
 fn lower_in_subquery(query: &Query, format: &dyn TableFormat) -> Result<SharedList, PlanError> {
-    let logical = lower_query(query, format, BTreeMap::new())?;
+    let logical = lower_query(query, format, CURRENT_CTES.with_borrow(|c| c.clone()))?;
     let schema = logical.schema();
     if schema.fields().len() != 1 {
         return Err(PlanError::Bind {
@@ -148,6 +159,9 @@ fn lower_query(
         let plan = lower_query(&cte.query, format, ctes.clone())?;
         ctes.insert(name, retag_source(plan, &cte.name.name));
     }
+    let saved_ctes = CURRENT_CTES.with_borrow(|current| current.clone());
+    let _cte_guard = CteScopeGuard(Some(saved_ctes));
+    CURRENT_CTES.with_borrow_mut(|current| *current = ctes.clone());
     let (source, left_schema) = bound_source(&q.from, format, &ctes)?;
     let mut current_schema = Arc::new(arrow::datatypes::Schema::new(tagged_fields(
         &left_schema,
@@ -739,7 +753,7 @@ fn extract_hash_join(
     kind: JoinKind,
 ) -> Result<HashJoinKeyExtraction, PlanError> {
     let mut conjuncts = Vec::new();
-    split_conjuncts(on, &mut conjuncts);
+    split_conjuncts(on.clone(), &mut conjuncts);
     let mut probe_keys = Vec::new();
     let mut build_keys = Vec::new();
     let mut residual = Vec::new();
@@ -777,17 +791,24 @@ fn extract_hash_join(
         }
     }
     if probe_keys.is_empty() {
-        return Err(PlanError::Bind {
-            span,
-            message: format!(
-                "{} JOIN requires at least one equality predicate between the two inputs",
-                match kind {
-                    JoinKind::Inner => "INNER",
-                    JoinKind::Left => "LEFT",
-                    JoinKind::Right => "RIGHT",
-                }
-            ),
-        });
+        let Some(join_key) = find_connecting_equality(&on, left_width) else {
+            return Err(PlanError::Bind {
+                span,
+                message: format!(
+                    "{} JOIN requires at least one equality predicate between the two inputs",
+                    match kind {
+                        JoinKind::Inner => "INNER",
+                        JoinKind::Left => "LEFT",
+                        JoinKind::Right => "RIGHT",
+                    }
+                ),
+            });
+        };
+        let (probe_key, build_key) = join_key;
+        probe_keys.push(probe_key);
+        build_keys.push(remap_right_columns(build_key, left_width));
+        residual.clear();
+        residual.push(on);
     }
     Ok((
         probe_keys,
@@ -908,6 +929,49 @@ fn remap_right_columns(expr: Expr, left_width: usize) -> Expr {
             value,
             negated,
         },
+    }
+}
+
+fn find_connecting_equality(
+    expr: &Expr,
+    left_width: usize,
+) -> Option<(pylon_expr::Expr, pylon_expr::Expr)> {
+    match expr {
+        Expr::Binary {
+            op: pylon_expr::BinaryOp::Eq,
+            left,
+            right,
+            ..
+        } => {
+            let left_side =
+                |refs: &[usize]| !refs.is_empty() && refs.iter().all(|index| *index < left_width);
+            let right_side =
+                |refs: &[usize]| !refs.is_empty() && refs.iter().all(|index| *index >= left_width);
+            let lr = left.column_refs();
+            let rr = right.column_refs();
+            if left_side(&lr) && right_side(&rr) {
+                Some(((**left).clone(), (**right).clone()))
+            } else if left_side(&rr) && right_side(&lr) {
+                Some(((**right).clone(), (**left).clone()))
+            } else {
+                None
+            }
+        }
+        Expr::Binary {
+            op: pylon_expr::BinaryOp::Or,
+            left,
+            right,
+            ..
+        } => find_connecting_equality(left, left_width)
+            .or_else(|| find_connecting_equality(right, left_width)),
+        Expr::Binary {
+            op: pylon_expr::BinaryOp::And,
+            left,
+            right,
+            ..
+        } => find_connecting_equality(left, left_width)
+            .or_else(|| find_connecting_equality(right, left_width)),
+        _ => None,
     }
 }
 
