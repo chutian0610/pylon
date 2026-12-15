@@ -67,6 +67,8 @@ pub struct WireAggregateSpec {
 pub struct WireAggExpr {
     pub func: WireAggFunc,
     pub arg: Option<pylon_expr::serde::WireExpr>,
+    #[serde(default)]
+    pub distinct: bool,
     pub name: String,
     pub data_type: pylon_expr::serde::WireDataType,
 }
@@ -130,7 +132,7 @@ pub fn encode_fragment(
     }
     if !pipeline.subqueries.is_empty() {
         return Err(FragmentError::Encode(
-            "remote fragments do not support subqueries".to_string(),
+            "remote fragments do not support unmaterialized subqueries".to_string(),
         ));
     }
     if pipeline.sort.is_some() {
@@ -289,11 +291,6 @@ fn wire_operator(operator: &Operator) -> std::result::Result<WireOperator, Fragm
 fn wire_aggregate_spec(
     spec: &pylon_plan::AggregateSpec,
 ) -> std::result::Result<WireAggregateSpec, FragmentError> {
-    if spec.aggs.iter().any(|agg| agg.distinct) {
-        return Err(FragmentError::Encode(
-            "distinct aggregates are not yet supported by remote fragments".to_string(),
-        ));
-    }
     Ok(WireAggregateSpec {
         keys: spec
             .keys
@@ -313,6 +310,7 @@ fn wire_aggregate_spec(
                         .map(pylon_expr::serde::WireExpr::try_from)
                         .transpose()
                         .map_err(|error| FragmentError::Encode(error.to_string()))?,
+                    distinct: agg.distinct,
                     name: agg.name.clone(),
                     data_type: pylon_expr::serde::WireDataType::try_from(&agg.data_type)
                         .map_err(|error| FragmentError::Encode(error.to_string()))?,
@@ -364,9 +362,9 @@ fn local_aggregate_spec(
                             .map(Expr::try_from)
                             .transpose()
                             .map_err(|error| FragmentError::Decode(error.to_string()))?,
+                        distinct: agg.distinct,
                         name: agg.name.clone(),
                         data_type: wire_data_type(&agg.data_type)?,
-                        distinct: false,
                     })
                 },
             )
@@ -1128,7 +1126,12 @@ pub fn execute_partial_fragment(
             "partial fragment requires an aggregate spec".to_string(),
         ));
     };
-    pylon_exec::execute_partial_aggregate(pipeline, &spec, &PipelineDriver::default())
+    let mut pipeline = pipeline;
+    pipeline.aggregate = Some(spec.clone());
+    pipeline.output_schema = pylon_exec::partial_aggregate_schema(&spec);
+    pipeline.post_aggregate_projection = None;
+    PipelineDriver::default()
+        .run(&pipeline)
         .map_err(|error| FragmentError::Execute(error.to_string()))
 }
 
@@ -1140,11 +1143,28 @@ pub fn merge_shuffle_batches(
     batches: Vec<arrow::array::RecordBatch>,
 ) -> std::result::Result<pylon_plan::QueryResult, FragmentError> {
     let spec = local_aggregate_spec(final_aggregate)?;
-    let result = pylon_exec::merge_partial_aggregate(&spec, batches)
+    let mut result = pylon_exec::merge_partial_aggregate(&spec, batches)
         .map_err(|error| FragmentError::Execute(error.to_string()))?;
-    let schema = match post_aggregate_projection {
-        Some((_, schema_bytes)) => std::sync::Arc::new(decode_schema(schema_bytes)?),
-        None => spec.schema.clone(),
+    let schema = if let Some((exprs, schema_bytes)) = post_aggregate_projection {
+        let schema = std::sync::Arc::new(decode_schema(schema_bytes)?);
+        let projection = Operator::Project {
+            exprs: exprs
+                .iter()
+                .map(|expr| Expr::try_from(expr.clone()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| FragmentError::Decode(error.to_string()))?,
+            schema: schema.clone(),
+        };
+        result = result
+            .into_iter()
+            .map(|batch| {
+                pylon_exec::eval_operator(&projection, &batch)
+                    .map_err(|error| FragmentError::Execute(error.to_string()))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        schema
+    } else {
+        spec.schema.clone()
     };
     Ok(pylon_plan::QueryResult {
         schema,
@@ -1434,11 +1454,9 @@ fn can_distribute_aggregate(pipeline: &Pipeline) -> bool {
         && pipeline.sort.is_none()
         && pipeline.limit.is_none()
         && !pipeline.aggregate.as_ref().is_some_and(|spec| {
-            spec.aggs.iter().any(|agg| agg.distinct)
-                || spec
-                    .keys
-                    .iter()
-                    .any(|key| group_key_may_be_null(key, &pipeline.scan_schema))
+            spec.keys
+                .iter()
+                .any(|key| group_key_may_be_null(key, &pipeline.scan_schema))
         })
 }
 
@@ -1469,6 +1487,7 @@ async fn run_distributed_aggregate_pipeline(
         .aggregate
         .clone()
         .ok_or(CoordinatorError::UnsupportedOperator)?;
+    let output_schema = pipeline.output_schema.clone();
     let mut combined_batches = Vec::new();
     let num_workers = endpoints.len();
     let post_aggregate_projection = pipeline.post_aggregate_projection.clone();
@@ -1528,6 +1547,17 @@ async fn run_distributed_aggregate_pipeline(
             schema = Some(result.schema.clone());
         }
         combined_batches.extend(result.batches);
+    }
+    if schema.as_ref() != Some(&output_schema) {
+        combined_batches = combined_batches
+            .into_iter()
+            .map(|batch| {
+                RecordBatch::try_new(output_schema.clone(), batch.columns().to_vec()).map_err(
+                    |error| CoordinatorError::Fragment(FragmentError::Execute(error.to_string())),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        schema = Some(output_schema);
     }
     Ok(pylon_plan::QueryResult {
         schema: schema.ok_or(CoordinatorError::UnsupportedOperator)?,
