@@ -65,29 +65,29 @@ ORDER BY l_returnflag, l_linestatus
         """
 SELECT s_acctbal, s_name, n_name, p_partkey,
        p_mfgr, s_address, s_phone, s_comment
-FROM part, supplier, partsupp, nation, region
-WHERE p_partkey = ps_partkey
-  AND s_suppkey = ps_suppkey
-  AND p_size = 15
-  AND p_type LIKE '%BRASS'
-  AND s_nationkey = n_nationkey
-  AND n_regionkey = r_regionkey
-  AND r_name = 'EUROPE'
-  AND ps_supplycost = (
-      SELECT MIN(ps_supplycost)
+FROM part
+JOIN partsupp ON p_partkey = ps_partkey
+JOIN supplier ON s_suppkey = ps_suppkey
+JOIN nation ON s_nationkey = n_nationkey
+JOIN region ON n_regionkey = r_regionkey
+JOIN (SELECT ps_partkey AS mc_partkey,
+             MIN(ps_supplycost) AS min_cost
       FROM partsupp, supplier, nation, region
-      WHERE p_partkey = ps_partkey
-        AND s_suppkey = ps_suppkey
-        AND p_partkey = ps_partkey
+      WHERE s_suppkey = ps_suppkey
         AND s_nationkey = n_nationkey
         AND n_regionkey = r_regionkey
         AND r_name = 'EUROPE'
-  )
+      GROUP BY ps_partkey) mc
+  ON p_partkey = mc.mc_partkey
+ AND ps_supplycost = mc.min_cost
+WHERE p_size = 15
+  AND p_type LIKE '%BRASS'
+  AND r_name = 'EUROPE'
 ORDER BY s_acctbal DESC, n_name, s_name, p_partkey
 LIMIT 100
 """,
-        PARTIAL,
-        ("scalar subquery",),
+        SUPPORTED,
+        (),
     ),
     3: TpcHQuery(
         "shipping priority",
@@ -115,19 +115,17 @@ LIMIT 10
 SELECT o_orderpriority,
        COUNT(*) AS order_count
 FROM orders
+JOIN (SELECT DISTINCT l_orderkey
+      FROM lineitem
+      WHERE l_commitdate < l_receiptdate) matched
+  ON o_orderkey = matched.l_orderkey
 WHERE o_orderdate >= DATE '1993-07-01'
   AND o_orderdate < DATE '1993-10-01'
-  AND EXISTS (
-      SELECT *
-      FROM lineitem
-      WHERE l_orderkey = o_orderkey
-        AND l_commitdate < l_receiptdate
-  )
 GROUP BY o_orderpriority
 ORDER BY o_orderpriority
 """,
-        PARTIAL,
-        ("correlated EXISTS",),
+        SUPPORTED,
+        (),
     ),
     5: TpcHQuery(
         "local supplier volume",
@@ -388,18 +386,19 @@ ORDER BY supplier_cnt DESC, p_brand, p_type, p_size
         "small-quantity-order revenue",
         """
 SELECT SUM(l_extendedprice) / 7.0 AS avg_yearly
-FROM lineitem, part
+FROM lineitem, part,
+     (SELECT l_partkey AS avg_partkey,
+             0.2 * AVG(l_quantity) AS avg_qty
+      FROM lineitem
+      GROUP BY l_partkey) pa
 WHERE p_partkey = l_partkey
   AND p_brand = 'Brand#23'
   AND p_container = 'MED BOX'
-  AND l_quantity < (
-      SELECT 0.2 * AVG(l_quantity)
-      FROM lineitem
-      WHERE l_partkey = p_partkey
-  )
+  AND l_quantity < pa.avg_qty
+  AND l_partkey = pa.avg_partkey
 """,
-        PARTIAL,
-        ("scalar subquery",),
+        SUPPORTED,
+        (),
     ),
     18: TpcHQuery(
         "large volume customer",
@@ -462,30 +461,26 @@ WHERE (
         "potential part promotion",
         """
 SELECT s_name, s_address
-FROM supplier, nation
-WHERE s_nationkey = n_nationkey
-  AND n_name = 'CANADA'
-  AND s_suppkey IN (
-      SELECT ps_suppkey
+FROM supplier
+JOIN nation ON s_nationkey = n_nationkey
+JOIN (SELECT DISTINCT ps_suppkey
       FROM partsupp
-      WHERE ps_partkey IN (
-          SELECT p_partkey
-          FROM part
-          WHERE p_name LIKE 'forest%'
-      )
-        AND ps_availqty > (
-            SELECT 0.5 * SUM(l_quantity)
+      JOIN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') fp
+        ON ps_partkey = fp.p_partkey
+      JOIN (SELECT l_partkey AS qty_partkey, l_suppkey AS qty_suppkey,
+                   0.5 * SUM(l_quantity) AS qty_threshold
             FROM lineitem
-            WHERE l_partkey = ps_partkey
-              AND l_suppkey = ps_suppkey
-              AND l_shipdate >= DATE '1994-01-01'
+            WHERE l_shipdate >= DATE '1994-01-01'
               AND l_shipdate < DATE '1995-01-01'
-        )
-  )
+            GROUP BY l_partkey, l_suppkey) qty
+        ON ps_partkey = qty.qty_partkey AND ps_suppkey = qty.qty_suppkey
+      WHERE ps_availqty * 1.0 > qty.qty_threshold) qualifying
+  ON s_suppkey = qualifying.ps_suppkey
+WHERE n_name = 'CANADA'
 ORDER BY s_name
 """,
-        PARTIAL,
-        ("correlated scalar subquery", "nested subquery in IN"),
+        SUPPORTED,
+        (),
     ),
     21: TpcHQuery(
         "identifying supplier problems",
