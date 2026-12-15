@@ -1,0 +1,32 @@
+docs/benchmarks/m3-sf1.md
+  s_b5696480764257::t_d2a33f90069aad 11-12
+scripts/duckdb_oracle.py
+  s_b5696480764257::t_f370f3d9dba936 182-189,198
+scripts/run_m3_acceptance.sh
+  s_b5696480764257::t_f370f3d9dba936 95-100,130-131,181-183,190-193,248
+  s_b5696480764257::t_d2a33f90069aad 250
+README.md
+  s_b5696480764257::t_f370f3d9dba936 229-230
+scripts/generate_tpch.py
+  s_b5696480764257::t_f370f3d9dba936 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "ef895e9e9715dc793a994b3ecf7da3b30bc5c9d0",
+  "prompts": {},
+  "sessions": {
+    "s_b5696480764257": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27314-04d6-70f2-9e77-3eba4a6a1ae3",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_d2a33f90069aad": 28,
+    "t_f370f3d9dba936": 28
+  }
+}
