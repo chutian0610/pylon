@@ -1,0 +1,29 @@
+scripts/run_m3_acceptance.sh
+  s_f6496dd23ba4e0::t_65e13acfdeb81e 120-123
+scripts/test_m3_acceptance.py
+  s_f6496dd23ba4e0::t_65e13acfdeb81e 18-24,124-131,133-137,139-147
+  s_f6496dd23ba4e0::t_a8932d806d8de1 132,138
+  s_f6496dd23ba4e0::t_ddf113f6e8e777 148-149
+scripts/m3_acceptance.py
+  s_f6496dd23ba4e0::t_65e13acfdeb81e 37-50,329-331,333-335,337-353
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "12a37531a345f05ea429139af95a2300f3c75da9",
+  "prompts": {},
+  "sessions": {
+    "s_f6496dd23ba4e0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2977d-40bf-7883-a8b8-377c1b76b570",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_65e13acfdeb81e": 11,
+    "t_a8932d806d8de1": 11
+  }
+}
