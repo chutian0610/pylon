@@ -117,25 +117,10 @@ has_tpch_data() {
 }
 
 validate_reused_scale_factor() {
-  local metadata="$1/.pylon-m3-acceptance.json"
-  if [[ ! -f "$metadata" ]]; then
-    return 0
-  fi
-  if ! PYTHONPATH=scripts .venv/bin/python - "$SCALE_FACTOR" "$metadata" <<'PY'
-import json
-import pathlib
-import sys
-
-scale_factor, metadata_path = sys.argv[1:]
-metadata = json.loads(pathlib.Path(metadata_path).read_text(encoding="utf-8"))
-if float(metadata["scale_factor"]) != float(scale_factor):
-    raise SystemExit(
-        f"data dir scale factor is {metadata['scale_factor']}, expected {scale_factor}"
-    )
-PY
-  then
-    return 1
-  fi
+  PYTHONPATH=scripts .venv/bin/python scripts/m3_acceptance.py \
+    --validate-data-dir \
+    --data-dir "$1" \
+    --scale-factor "$SCALE_FACTOR"
 }
 
 if [[ -n "$DATA_DIR_ARG" ]]; then

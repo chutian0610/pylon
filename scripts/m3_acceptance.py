@@ -34,6 +34,20 @@ def parse_query_numbers(value: str) -> list[int]:
     return sorted(set(numbers))
 
 
+def validate_scale_factor(data_dir: pathlib.Path, scale_factor: str) -> None:
+    metadata_path = data_dir / ".pylon-m3-acceptance.json"
+    if not metadata_path.exists():
+        return
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        expected = float(scale_factor)
+        actual = float(metadata["scale_factor"])
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid M3 data-dir metadata: {metadata_path}") from error
+    if actual != expected:
+        raise ValueError(f"data dir scale factor is {metadata['scale_factor']}, expected {scale_factor}")
+
+
 def first_mismatch(
     left: list[list[str]], right: list[list[str]], numeric_tolerance: bool
 ) -> dict[str, str | int] | None:
@@ -312,12 +326,31 @@ def run_full_checks_pylon(sql: str) -> subprocess.CompletedProcess[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=pathlib.Path, required=True)
-    parser.add_argument("--log-dir", type=pathlib.Path, required=True)
-    parser.add_argument("--runs", type=int, required=True)
+    parser.add_argument("--data-dir", type=pathlib.Path)
+    parser.add_argument("--log-dir", type=pathlib.Path)
+    parser.add_argument("--runs", type=int)
     parser.add_argument("--queries", default="")
-    parser.add_argument("--benchmark-output", type=pathlib.Path, required=True)
+    parser.add_argument("--benchmark-output", type=pathlib.Path)
+    parser.add_argument("--scale-factor", default="1")
+    parser.add_argument("--validate-data-dir", action="store_true")
     arguments = parser.parse_args()
+    if arguments.validate_data_dir:
+        if arguments.data_dir is None:
+            parser.error("--validate-data-dir requires --data-dir")
+        try:
+            validate_scale_factor(arguments.data_dir, arguments.scale_factor)
+        except ValueError as error:
+            parser.error(str(error))
+        return 0
+    if (
+        arguments.data_dir is None
+        or arguments.log_dir is None
+        or arguments.runs is None
+        or arguments.benchmark_output is None
+    ):
+        parser.error(
+            "--data-dir, --log-dir, --runs, and --benchmark-output are required unless --validate-data-dir is used"
+        )
     try:
         queries = parse_query_numbers(arguments.queries)
     except ValueError as error:

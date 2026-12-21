@@ -15,7 +15,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from m3_acceptance import first_mismatch, parse_query_numbers, run_acceptance, write_failure_artifacts
+from m3_acceptance import (
+    first_mismatch,
+    parse_query_numbers,
+    run_acceptance,
+    validate_scale_factor,
+    write_failure_artifacts,
+)
 
 
 class QuerySelectionTests(unittest.TestCase):
@@ -113,6 +119,32 @@ class AcceptanceRunTests(unittest.TestCase):
             self.assertEqual(comparison["worker_output"], ["worker-0.log"])
             self.assertIn("First failing topology: local", (failure_dir / "summary.md").read_text(encoding="utf-8"))
             self.assertEqual(benchmark_path.read_text(encoding="utf-8"), "")
+
+
+class ScaleFactorTests(unittest.TestCase):
+    def test_allows_data_dir_without_generated_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            validate_scale_factor(pathlib.Path(directory), "0.01")
+
+    def test_allows_equivalent_numeric_scale_factors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = pathlib.Path(directory)
+            (data_dir / ".pylon-m3-acceptance.json").write_text('{"scale_factor": "0.010"}', encoding="utf-8")
+            validate_scale_factor(data_dir, "0.01")
+
+    def test_rejects_mismatched_scale_factor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = pathlib.Path(directory)
+            (data_dir / ".pylon-m3-acceptance.json").write_text('{"scale_factor": "0.02"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "data dir scale factor is 0.02, expected 0.01"):
+                validate_scale_factor(data_dir, "0.01")
+
+    def test_rejects_invalid_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = pathlib.Path(directory)
+            (data_dir / ".pylon-m3-acceptance.json").write_text("not-json", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid M3 data-dir metadata"):
+                validate_scale_factor(data_dir, "0.01")
 
 
 if __name__ == "__main__":
