@@ -822,7 +822,8 @@ fn partial_count_distinct_merges_exact_sets() {
     let spec = first_shard.aggregate.clone().unwrap();
     assert!(spec.aggs[0].distinct);
     assert_eq!(
-        pylon_exec::partial_aggregate_schema(&spec)
+        pylon_plan::partial_aggregate_schema(&spec)
+            .unwrap()
             .field(0)
             .data_type(),
         &DataType::Binary

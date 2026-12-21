@@ -7,7 +7,8 @@ use arrow::array::AsArray;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use futures_util::StreamExt;
 use pylon_plan::{
-    Operator, PlanError, execute_metadata, plan, plan_explain, plan_metadata, render,
+    Operator, PartialAggKind, PartialAggregateEnvelope, PlanError, execute_metadata, plan,
+    plan_explain, plan_metadata, render,
 };
 use pylon_sql::{AggFunc, JoinKind, Span};
 use pylon_table::testing::{FixtureSpec, write_fixture_table};
@@ -102,6 +103,76 @@ fn plans_extract_substr_and_count_distinct() {
     );
     assert_eq!(names(&p.output_schema), ["prefix", "count(DISTINCT a)"]);
     assert!(physical.contains("Aggregate"), "{physical}");
+}
+
+#[test]
+fn partial_aggregate_envelope_round_trips_arrow_schema() {
+    let (_dir, format) = fixture();
+    let pipeline = plan(
+        "SELECT b, COUNT(*), SUM(c), MIN(c), MAX(c), AVG(c) FROM t GROUP BY b",
+        &format,
+    )
+    .unwrap();
+    let spec = pipeline.aggregate.clone().unwrap();
+    let envelope = PartialAggregateEnvelope::try_from(&spec).unwrap();
+
+    assert_eq!(envelope.keys.len(), 1);
+    assert_eq!(
+        envelope
+            .values
+            .iter()
+            .map(|value| value.kind)
+            .collect::<Vec<_>>(),
+        [
+            PartialAggKind::Count,
+            PartialAggKind::Sum,
+            PartialAggKind::Min,
+            PartialAggKind::Max,
+            PartialAggKind::AvgSum,
+            PartialAggKind::AvgCount,
+        ]
+    );
+
+    let schema = pylon_plan::partial_aggregate_schema(&spec).unwrap();
+    let round_trip = PartialAggregateEnvelope::from_schema(&schema)
+        .unwrap()
+        .expect("partial schema metadata");
+    assert_eq!(round_trip, envelope);
+    assert_eq!(round_trip.schema().unwrap().as_ref(), schema.as_ref());
+}
+
+#[test]
+fn partial_aggregate_spec_uses_typed_output_roles() {
+    let (_dir, format) = fixture();
+    let pipeline = plan(
+        "SELECT b, COUNT(DISTINCT a), COUNT(*) FROM t GROUP BY b",
+        &format,
+    )
+    .unwrap();
+    let spec = pipeline.aggregate.clone().unwrap();
+    let partial = pylon_plan::partial_aggregate_spec(&spec).unwrap();
+
+    assert_eq!(
+        partial
+            .aggs
+            .iter()
+            .map(|agg| agg.partial_role)
+            .collect::<Vec<_>>(),
+        [
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::CountDistinct
+            )),
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::Count
+            )),
+        ]
+    );
+    assert_eq!(
+        pylon_plan::partial_aggregate_schema(&partial)
+            .unwrap()
+            .as_ref(),
+        partial.schema.as_ref()
+    );
 }
 
 #[test]

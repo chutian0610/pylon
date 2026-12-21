@@ -87,6 +87,7 @@ pub struct AggExpr {
     pub distinct: bool,
     pub name: String,
     pub data_type: DataType,
+    pub partial_role: Option<crate::PartialAggregateRole>,
 }
 
 #[derive(Debug, Clone)]
