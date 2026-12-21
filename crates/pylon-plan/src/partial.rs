@@ -54,20 +54,14 @@ pub enum PartialAggregateRole {
 pub struct PartialAggregateField {
     pub name: String,
     pub data_type: WireDataType,
-    pub nullable: bool,
 }
 
 impl PartialAggregateField {
-    fn new(
-        name: impl Into<String>,
-        data_type: &DataType,
-        nullable: bool,
-    ) -> Result<Self, PlanError> {
+    fn new(name: impl Into<String>, data_type: &DataType) -> Result<Self, PlanError> {
         Ok(Self {
             name: name.into(),
             data_type: WireDataType::try_from(data_type)
                 .map_err(|error| PlanError::Internal(error.to_string()))?,
-            nullable,
         })
     }
 }
@@ -93,7 +87,7 @@ impl TryFrom<&AggregateSpec> for PartialAggregateEnvelope {
             .iter()
             .enumerate()
             .map(|(index, key)| {
-                PartialAggregateField::new(format!("pylon_key_{index}"), &key.data_type(), true)
+                PartialAggregateField::new(format!("pylon_key_{index}"), &key.data_type())
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut values = Vec::new();
@@ -101,37 +95,33 @@ impl TryFrom<&AggregateSpec> for PartialAggregateEnvelope {
             match agg.func {
                 AggFunc::Count if agg.distinct => values.push(PartialAggregateValue {
                     kind: PartialAggKind::CountDistinct,
-                    field: PartialAggregateField::new("pylon_distinct", &DataType::Binary, true)?,
+                    field: PartialAggregateField::new("pylon_distinct", &DataType::Binary)?,
                 }),
                 AggFunc::Count => values.push(PartialAggregateValue {
                     kind: PartialAggKind::Count,
-                    field: PartialAggregateField::new("pylon_count", &DataType::Int64, true)?,
+                    field: PartialAggregateField::new("pylon_count", &DataType::Int64)?,
                 }),
                 AggFunc::Sum => values.push(PartialAggregateValue {
                     kind: PartialAggKind::Sum,
-                    field: PartialAggregateField::new("pylon_sum", &agg.data_type, true)?,
+                    field: PartialAggregateField::new("pylon_sum", &agg.data_type)?,
                 }),
                 AggFunc::Min => values.push(PartialAggregateValue {
                     kind: PartialAggKind::Min,
-                    field: PartialAggregateField::new("pylon_min", &agg.data_type, true)?,
+                    field: PartialAggregateField::new("pylon_min", &agg.data_type)?,
                 }),
                 AggFunc::Max => values.push(PartialAggregateValue {
                     kind: PartialAggKind::Max,
-                    field: PartialAggregateField::new("pylon_max", &agg.data_type, true)?,
+                    field: PartialAggregateField::new("pylon_max", &agg.data_type)?,
                 }),
                 AggFunc::Avg => {
                     let sum_type = avg_sum_type(agg);
                     values.push(PartialAggregateValue {
                         kind: PartialAggKind::AvgSum,
-                        field: PartialAggregateField::new("pylon_avg_sum", &sum_type, true)?,
+                        field: PartialAggregateField::new("pylon_avg_sum", &sum_type)?,
                     });
                     values.push(PartialAggregateValue {
                         kind: PartialAggKind::AvgCount,
-                        field: PartialAggregateField::new(
-                            "pylon_avg_count",
-                            &DataType::Int64,
-                            true,
-                        )?,
+                        field: PartialAggregateField::new("pylon_avg_count", &DataType::Int64)?,
                     });
                 }
             }
@@ -162,7 +152,7 @@ impl PartialAggregateEnvelope {
                 Ok(Field::new(
                     field.name.clone(),
                     arrow_data_type(&field.data_type)?,
-                    field.nullable,
+                    true,
                 ))
             })
             .collect()
@@ -174,7 +164,7 @@ impl PartialAggregateEnvelope {
             fields.push(Field::new(
                 value.field.name.clone(),
                 arrow_data_type(&value.field.data_type)?,
-                value.field.nullable,
+                true,
             ));
         }
         let metadata = self.metadata()?;
@@ -222,7 +212,7 @@ impl PartialAggregateEnvelope {
         for (index, (expected_field, expected_kind)) in expected.iter().enumerate() {
             let field = &fields[index];
             if *field.name() != expected_field.name
-                || field.is_nullable() != expected_field.nullable
+                || !field.is_nullable()
                 || *field.data_type() != arrow_data_type(&expected_field.data_type)?
             {
                 return Err(PlanError::Internal(
@@ -244,6 +234,9 @@ impl PartialAggregateEnvelope {
 pub fn partial_aggregate_envelope(
     spec: &AggregateSpec,
 ) -> Result<PartialAggregateEnvelope, PlanError> {
+    if let Some(envelope) = PartialAggregateEnvelope::from_schema(spec.schema.as_ref())? {
+        return Ok(envelope);
+    }
     PartialAggregateEnvelope::try_from(spec)
 }
 

@@ -15,6 +15,11 @@ _Avoid_: chunk、vector、裸用的 batch
 由驱动线程主动把 Morsel 沿算子序列推送到 Pipeline 终点（聚合或输出）的执行模型。
 _Avoid_: pull 执行、Volcano、iterator 式执行
 
+**Partial aggregate envelope**:
+Partial aggregate keys/payload 通过 typed Arrow schema metadata 和 serde wire envelope 交换；
+payload 按 role/kind 识别，不依赖 `pylon_distinct` magic string。
+_Avoid_: `pylon_distinct` 协议约定、裸 schema 推断
+
 **Worker**:
 执行被调度任务的计算进程，按无状态原则设计：可丢失状态一律外置到外部存储，
 进程随时可重建。常驻并可弹性伸缩，不与单个查询的生命周期绑定。
