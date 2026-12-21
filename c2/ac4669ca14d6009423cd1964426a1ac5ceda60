@@ -1,0 +1,29 @@
+scripts/run_m3_acceptance.sh
+  s_f6496dd23ba4e0::t_2e095671b54bea 14,42-45,78-89
+  s_f6496dd23ba4e0::t_491ba099e599a9 72
+  s_f6496dd23ba4e0::t_1917da464215dd 103-109
+scripts/check_ci.sh
+  s_f6496dd23ba4e0::t_a1fb420650e712 40-72
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "c2ac4669ca14d6009423cd1964426a1ac5ceda60",
+  "prompts": {},
+  "sessions": {
+    "s_f6496dd23ba4e0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2977d-40bf-7883-a8b8-377c1b76b570",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1917da464215dd": 7,
+    "t_2e095671b54bea": 7,
+    "t_491ba099e599a9": 7,
+    "t_a1fb420650e712": 7
+  }
+}
