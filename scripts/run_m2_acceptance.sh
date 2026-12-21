@@ -83,7 +83,8 @@ LOCAL_OUTPUT="$DATA_DIR/local.txt"
 DISTRIBUTED_OUTPUT="$DATA_DIR/distributed.txt"
 
 ./target/debug/pylon --data-dir "$DATA_DIR" "$SQL" > "$LOCAL_OUTPUT"
-export PYLON_WORKERS="$(IFS=,; echo "${WORKER_ENDPOINTS[*]}")"
+PYLON_WORKERS="$(IFS=,; echo "${WORKER_ENDPOINTS[*]}")"
+export PYLON_WORKERS
 ./target/debug/pylon --remote --data-dir "$DATA_DIR" "$SQL" > "$DISTRIBUTED_OUTPUT"
 
 python3 - "$LOCAL_OUTPUT" "$DISTRIBUTED_OUTPUT" <<'PY'
