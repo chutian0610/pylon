@@ -1,0 +1,36 @@
+.github/workflows/m3-acceptance.yml
+  s_0a699de6dd9b1a::t_379a7d35d0ef4c 34-35
+  s_0a699de6dd9b1a::t_3cefda073590ef 9
+scripts/run_m3_acceptance.sh
+  s_0a699de6dd9b1a::t_6b09de5751e095 87-88
+.github/workflows/ci.yml
+  s_0a699de6dd9b1a::t_6b09de5751e095 29-34
+  s_0a699de6dd9b1a::t_379a7d35d0ef4c 26-27
+scripts/run_m2_acceptance.sh
+  s_0a699de6dd9b1a::t_6b09de5751e095 86-87
+README.md
+  s_0a699de6dd9b1a::t_6b09de5751e095 95-96,107,257
+scripts/check_ci.sh
+  s_0a699de6dd9b1a::t_6b09de5751e095 1-39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "382d08014dfef8a6f6067c37bb11ccca2c936cf9",
+  "prompts": {},
+  "sessions": {
+    "s_0a699de6dd9b1a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2790a-6183-7271-af57-125d279fa226",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_379a7d35d0ef4c": 16,
+    "t_3cefda073590ef": 16,
+    "t_6b09de5751e095": 16
+  }
+}
