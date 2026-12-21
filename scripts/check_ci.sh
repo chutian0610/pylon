@@ -67,6 +67,6 @@ assert_query_failure() {
 assert_query_selection "$(seq 1 22)"
 assert_query_selection $'1\n6' --query 1,6
 assert_query_selection $'1\n6\n7\n8' --query 1,6 --query 7 8
-assert_query_failure "--query contains an empty query number" --query 1,,2
-assert_query_failure "query number must be between 1 and 22: 23" --query 23
+assert_query_failure "queries must be comma-separated integers" --query 1,,2
+assert_query_failure "invalid query number(s): 23; valid: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22" --query 23
 assert_query_failure "--output is only supported by full Q1-Q22 runs" --query 1 --output out.md

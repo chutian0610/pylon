@@ -21,8 +21,10 @@ from m3_acceptance import (
     first_mismatch,
     parse_query_numbers,
     run_acceptance,
+    run_full_checks,
     validate_scale_factor,
     write_failure_artifacts,
+    write_process_failure_artifacts,
 )
 
 
@@ -122,6 +124,54 @@ class AcceptanceRunTests(unittest.TestCase):
             self.assertEqual(comparison["worker_output"], ["worker-0.log"])
             self.assertIn("First failing topology: local", (failure_dir / "summary.md").read_text(encoding="utf-8"))
             self.assertEqual(benchmark_path.read_text(encoding="utf-8"), "")
+
+
+class ProcessFailureArtifactTests(unittest.TestCase):
+    def test_writes_global_check_process_diagnostics(self) -> None:
+        process = subprocess.CompletedProcess(
+            ["./target/debug/pylon", "--remote", "SELECT 1"],
+            1,
+            "output\n",
+            "worker 127.0.0.1:1 is unreachable: transport error\n",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            log_dir = pathlib.Path(directory)
+            (log_dir / "worker-0.log").write_text("worker output\n", encoding="utf-8")
+            failure_dir = write_process_failure_artifacts(log_dir, "worker-unreachable", process)
+
+            self.assertEqual(
+                {path.name for path in failure_dir.iterdir()},
+                {"command.txt", "details.json", "pylon.stderr", "pylon.stdout", "summary.md"},
+            )
+            self.assertEqual(
+                (failure_dir / "command.txt").read_text(encoding="utf-8"),
+                "./target/debug/pylon --remote 'SELECT 1'\n",
+            )
+            details = json.loads((failure_dir / "details.json").read_text(encoding="utf-8"))
+            self.assertEqual(details["worker_output"], ["worker-0.log"])
+            self.assertIn("# worker-unreachable failure", (failure_dir / "summary.md").read_text(encoding="utf-8"))
+
+    def test_persists_worker_and_join_check_failures(self) -> None:
+        worker_unreachable = subprocess.CompletedProcess(
+            ["./target/debug/pylon", "--remote", "SELECT 1"],
+            1,
+            "",
+            "worker 127.0.0.1:1 is unreachable: transport error\n",
+        )
+        join_type_error = subprocess.CompletedProcess(
+            ["./target/debug/pylon", "SELECT n.n_name FROM nation JOIN region ON n_nationkey = r_name"],
+            0,
+            "rows\n",
+            "",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            with patch("m3_acceptance.subprocess.run", side_effect=[worker_unreachable, join_type_error]):
+                passed = run_full_checks(root, root)
+
+            self.assertFalse(passed)
+            for check_name in ("join-type-error", "worker-unreachable"):
+                self.assertTrue((root / "failures" / check_name / "pylon.stderr").is_file())
 
 
 class ScaleFactorTests(unittest.TestCase):

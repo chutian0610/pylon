@@ -10,6 +10,8 @@ ARTIFACT_DIR=""
 LOG_DIR_ARG=""
 DATA_DIR_ARG=""
 QUERY_NUMBERS=()
+QUERY_ARGUMENTS=()
+QUERY_SELECTED=0
 benchmark_file=""
 PRINT_QUERY_SELECTION=0
 
@@ -48,11 +50,12 @@ while [[ $# -gt 0 ]]; do
         echo "--query requires at least one query number" >&2
         exit 2
       fi
+      QUERY_SELECTED=1
       query_spec="$2"
       shift 2
       while [[ -n "$query_spec" ]]; do
         value="${query_spec%%,*}"
-        QUERY_NUMBERS+=("$value")
+        QUERY_ARGUMENTS+=("$value")
         if [[ "$query_spec" == *","* ]]; then
           query_spec="${query_spec#*,}"
         else
@@ -60,10 +63,10 @@ while [[ $# -gt 0 ]]; do
         fi
       done
       while [[ $# -gt 0 && "$1" =~ ^[0-9]+$ ]]; do
-        QUERY_NUMBERS+=("$1")
+        QUERY_ARGUMENTS+=("$1")
         shift
       done
-      if [[ -z "${QUERY_NUMBERS[*]:-}" ]]; then
+      if [[ -z "${QUERY_ARGUMENTS[*]:-}" ]]; then
         echo "--query requires at least one query number" >&2
         exit 2
       fi
@@ -75,19 +78,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${#QUERY_NUMBERS[@]}" -gt 0 ]]; then
-  for number in "${QUERY_NUMBERS[@]}"; do
-    if [[ -z "$number" ]]; then
-      echo "--query contains an empty query number" >&2
-      exit 2
-    fi
-    if [[ "$number" -lt 1 || "$number" -gt 22 ]]; then
-      echo "query number must be between 1 and 22: $number" >&2
-      exit 2
-    fi
-  done
+QUERY_SPEC="$(IFS=,; echo "${QUERY_ARGUMENTS[*]:-}")"
+if [[ "$QUERY_SELECTED" == 1 ]]; then
+  query_selection="$(PYTHONPATH=scripts .venv/bin/python scripts/m3_acceptance.py \
+    --print-query-selection \
+    --queries "$QUERY_SPEC")"
+  mapfile -t QUERY_NUMBERS <<< "$query_selection"
+else
+  QUERY_NUMBERS=()
 fi
-if [[ "${#QUERY_NUMBERS[@]}" -gt 0 && -n "$OUTPUT" ]]; then
+if [[ "$QUERY_SELECTED" == 1 && -n "$OUTPUT" ]]; then
   echo "--output is only supported by full Q1-Q22 runs" >&2
   exit 2
 fi
@@ -101,10 +101,9 @@ if [[ "$RUNS" -lt 1 ]]; then
   exit 2
 fi
 if [[ "$PRINT_QUERY_SELECTION" == 1 ]]; then
-  if [[ "${#QUERY_NUMBERS[@]}" -eq 0 ]]; then
-    mapfile -t QUERY_NUMBERS < <(seq 1 22)
-  fi
-  printf '%s\n' "${QUERY_NUMBERS[@]}"
+  PYTHONPATH=scripts .venv/bin/python scripts/m3_acceptance.py \
+    --print-query-selection \
+    --queries "$QUERY_SPEC"
   exit 0
 fi
 has_tpch_data() {

@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import tempfile
 import time
@@ -19,11 +20,17 @@ import duckdb
 from duckdb_oracle import normalize_engine_rows, normalized_rows, parse_pylon_rows
 from tpch_queries import QUERIES, TABLE_NAMES
 
+FULL_QUERY_NUMBERS = tuple(sorted(QUERIES))
+
+
+def is_full_acceptance(queries: list[int]) -> bool:
+    return tuple(queries) == FULL_QUERY_NUMBERS
+
 
 def parse_query_numbers(value: str) -> list[int]:
     values = value.strip()
     if not values:
-        return list(range(1, 23))
+        return list(FULL_QUERY_NUMBERS)
     try:
         numbers = [int(item.strip()) for item in values.split(",")]
     except ValueError as error:
@@ -148,7 +155,7 @@ class QueryComparison:
         return "none"
 
     @property
-    def first_mismatch(self) -> dict[str, str | int] | None:
+    def first_reported_mismatch(self) -> dict[str, str | int] | None:
         return self.local_mismatch or self.distributed_mismatch or self.topology_mismatch
 
 
@@ -174,7 +181,7 @@ def write_failure_artifacts(
     failure_dir = log_dir / "failures" / f"Q{number}"
     failure_dir.mkdir(parents=True, exist_ok=True)
     first_failing_topology = comparison.first_failing_topology
-    first_mismatch_detail = comparison.first_mismatch
+    first_mismatch_detail = comparison.first_reported_mismatch
 
     write_rows(failure_dir / "pylon-local.tsv", comparison.local.rows)
     write_rows(failure_dir / "pylon-distributed.tsv", comparison.distributed.rows)
@@ -247,6 +254,47 @@ def write_failure_artifacts(
     return failure_dir
 
 
+def write_process_failure_artifacts(
+    log_dir: pathlib.Path,
+    check_name: str,
+    process: subprocess.CompletedProcess[str],
+) -> pathlib.Path:
+    failure_dir = log_dir / "failures" / check_name
+    failure_dir.mkdir(parents=True, exist_ok=True)
+    command = shlex.join(process.args)
+    (failure_dir / "pylon.stdout").write_text(process.stdout, encoding="utf-8")
+    (failure_dir / "pylon.stderr").write_text(process.stderr, encoding="utf-8")
+    (failure_dir / "command.txt").write_text(command + "\n", encoding="utf-8")
+    worker_output = sorted(str(path.relative_to(log_dir)) for path in log_dir.glob("worker-*.log"))
+    details = {
+        "exit_code": process.returncode,
+        "command": command,
+        "worker_output": worker_output,
+    }
+    (failure_dir / "details.json").write_text(
+        json.dumps(details, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    summary = "\n".join(
+        [
+            f"# {check_name} failure",
+            "",
+            f"Command: `{command}`",
+            f"Exit code: {process.returncode}",
+            "",
+            "## Artifacts",
+            "",
+            "- `pylon.stdout` / `pylon.stderr`",
+            "- `command.txt`",
+            "- `details.json`",
+        ]
+    )
+    if worker_output:
+        summary += "\n- " + ", ".join(f"`{path}`" for path in worker_output)
+    (failure_dir / "summary.md").write_text(summary + "\n", encoding="utf-8")
+    return failure_dir
+
+
 def run_acceptance(
     data_dir: pathlib.Path,
     log_dir: pathlib.Path,
@@ -284,7 +332,7 @@ def run_acceptance(
             write_failure_artifacts(log_dir, number, sql, comparison)
             print(f"Q{number}: FAIL")
             print(f"  first failing topology: {comparison.first_failing_topology}")
-            print(f"  first mismatch: {_mismatch_detail(comparison.first_mismatch)}")
+            print(f"  first mismatch: {_mismatch_detail(comparison.first_reported_mismatch)}")
             print(f"  artifacts: {log_dir / 'failures' / f'Q{number}'}")
             print(f"  local exit: {comparison.local.process.returncode}")
             if comparison.local.process.stderr:
@@ -294,7 +342,7 @@ def run_acceptance(
                 print(f"  distributed error: {comparison.distributed.process.stderr.strip()}")
         else:
             print(f"Q{number}: PASS")
-            if queries == list(range(1, 23)):
+            if is_full_acceptance(queries):
                 for topology, prefix in (("local", ()), ("distributed", ("--remote",))):
                     values = []
                     for _ in range(runs):
@@ -312,7 +360,7 @@ def run_acceptance(
     return True
 
 
-def run_full_checks(data_dir: pathlib.Path) -> bool:
+def run_full_checks(data_dir: pathlib.Path, log_dir: pathlib.Path) -> bool:
     failed: list[str] = []
     unreachable = subprocess.run(
         ["./target/debug/pylon", "--remote", "SELECT 1"],
@@ -325,18 +373,23 @@ def run_full_checks(data_dir: pathlib.Path) -> bool:
             "PYLON_DATA_DIR": str(data_dir),
         },
     )
-    if unreachable.returncode == 0 or not unreachable.stderr.strip():
+    unreachable_passed = (
+        unreachable.returncode == 0
+        and unreachable.stderr.strip()
+        and "worker 127.0.0.1:1 is unreachable" in unreachable.stderr
+    )
+    if not unreachable_passed:
         failed.append("unreachable-worker")
-        print("worker-unreachable: FAIL")
-    elif "worker 127.0.0.1:1 is unreachable" not in unreachable.stderr:
-        failed.append("unreachable-worker")
+        write_process_failure_artifacts(log_dir, "worker-unreachable", unreachable)
         print("worker-unreachable: FAIL")
     else:
         print("worker-unreachable: PASS")
 
     join_error = run_full_checks_pylon("SELECT n.n_name FROM nation JOIN region ON n_nationkey = r_name")
-    if join_error.returncode == 0 or "cannot compare Int64 with Utf8" not in join_error.stderr:
+    join_error_passed = join_error.returncode != 0 and "cannot compare Int64 with Utf8" in join_error.stderr
+    if not join_error_passed:
         failed.append("join-type-error")
+        write_process_failure_artifacts(log_dir, "join-type-error", join_error)
         print("join-type-error: FAIL")
     else:
         print("join-type-error: PASS")
@@ -365,6 +418,7 @@ def main() -> int:
     parser.add_argument("--benchmark-output", type=pathlib.Path)
     parser.add_argument("--scale-factor", default="1")
     parser.add_argument("--validate-data-dir", action="store_true")
+    parser.add_argument("--print-query-selection", action="store_true")
     arguments = parser.parse_args()
     if arguments.validate_data_dir:
         if arguments.data_dir is None:
@@ -373,6 +427,13 @@ def main() -> int:
             validate_scale_factor(arguments.data_dir, arguments.scale_factor)
         except ValueError as error:
             parser.error(str(error))
+        return 0
+    if arguments.print_query_selection:
+        try:
+            queries = parse_query_numbers(arguments.queries)
+        except ValueError as error:
+            parser.error(str(error))
+        print("\n".join(str(number) for number in queries))
         return 0
     if (
         arguments.data_dir is None
@@ -388,8 +449,8 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     passed = run_acceptance(arguments.data_dir, arguments.log_dir, arguments.runs, queries, arguments.benchmark_output)
-    if passed and queries == list(range(1, 23)):
-        passed = run_full_checks(arguments.data_dir)
+    if passed and is_full_acceptance(queries):
+        passed = run_full_checks(arguments.data_dir, arguments.log_dir)
     return 0 if passed else 1
 
 
