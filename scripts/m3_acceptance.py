@@ -15,9 +15,6 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 
-import duckdb
-
-from duckdb_oracle import normalize_engine_rows, normalized_rows, parse_pylon_rows
 from tpch_queries import QUERIES, TABLE_NAMES
 
 FULL_QUERY_NUMBERS = tuple(sorted(QUERIES))
@@ -100,6 +97,8 @@ class TopologyResult:
 
     @classmethod
     def from_process(cls, process: subprocess.CompletedProcess[str]) -> TopologyResult:
+        from duckdb_oracle import normalize_engine_rows, parse_pylon_rows
+
         return cls(process, sorted(normalize_engine_rows(parse_pylon_rows(process.stdout))))
 
 
@@ -302,6 +301,10 @@ def run_acceptance(
     queries: list[int],
     benchmark_output: pathlib.Path,
 ) -> bool:
+    import duckdb
+
+    from duckdb_oracle import normalized_rows
+
     failed: list[int] = []
     with tempfile.NamedTemporaryFile(prefix="pylon-m3-benchmark.", delete=False) as file:
         benchmark_path = pathlib.Path(file.name)

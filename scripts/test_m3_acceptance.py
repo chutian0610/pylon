@@ -98,7 +98,7 @@ class AcceptanceRunTests(unittest.TestCase):
             benchmark_path = log_dir / "benchmark.tsv"
             with (
                 patch("m3_acceptance.subprocess.run", side_effect=fake_run),
-                patch("m3_acceptance.duckdb.connect", return_value=connection),
+                patch("duckdb.connect", return_value=connection),
             ):
                 passed = run_acceptance(log_dir, log_dir, 1, [1], benchmark_path)
 

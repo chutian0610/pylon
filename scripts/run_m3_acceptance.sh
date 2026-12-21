@@ -14,6 +14,14 @@ QUERY_ARGUMENTS=()
 QUERY_SELECTED=0
 benchmark_file=""
 PRINT_QUERY_SELECTION=0
+PYTHON_BIN="${PYLON_M3_PYTHON:-}"
+if [[ -z "$PYTHON_BIN" ]]; then
+  if [[ -x .venv/bin/python ]]; then
+    PYTHON_BIN=".venv/bin/python"
+  else
+    PYTHON_BIN="python3"
+  fi
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -80,7 +88,7 @@ done
 
 QUERY_SPEC="$(IFS=,; echo "${QUERY_ARGUMENTS[*]:-}")"
 if [[ "$QUERY_SELECTED" == 1 ]]; then
-  query_selection="$(PYTHONPATH=scripts .venv/bin/python scripts/m3_acceptance.py \
+  query_selection="$(PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
     --print-query-selection \
     --queries "$QUERY_SPEC")"
   mapfile -t QUERY_NUMBERS <<< "$query_selection"
@@ -101,7 +109,7 @@ if [[ "$RUNS" -lt 1 ]]; then
   exit 2
 fi
 if [[ "$PRINT_QUERY_SELECTION" == 1 ]]; then
-  PYTHONPATH=scripts .venv/bin/python scripts/m3_acceptance.py \
+  PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
     --print-query-selection \
     --queries "$QUERY_SPEC"
   exit 0
@@ -116,7 +124,7 @@ has_tpch_data() {
 }
 
 validate_reused_scale_factor() {
-  PYTHONPATH=scripts .venv/bin/python scripts/m3_acceptance.py \
+  PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
     --validate-data-dir \
     --data-dir "$1" \
     --scale-factor "$SCALE_FACTOR"
@@ -171,7 +179,7 @@ benchmark_file="$(mktemp)"
 PIDS=()
 
 if ! has_tpch_data "$DATA_DIR"; then
-  PYTHONPATH=scripts .venv/bin/python scripts/generate_tpch.py \
+  PYTHONPATH=scripts "$PYTHON_BIN" scripts/generate_tpch.py \
     --scale-factor "$SCALE_FACTOR" \
     --parquet-output "$DATA_DIR" \
     --files "$((WORKERS * 2))"
@@ -212,7 +220,7 @@ done
 : > "$benchmark_file"
 
 acceptance_failed=0
-if ! PYTHONPATH=scripts .venv/bin/python scripts/m3_acceptance.py \
+if ! PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
   --data-dir "$DATA_DIR" \
   --log-dir "$LOG_DIR" \
   --runs "$RUNS" \
@@ -233,7 +241,7 @@ if [[ "${#QUERY_NUMBERS[@]}" -gt 0 ]]; then
   exit 0
 fi
 
-PYTHONPATH=scripts .venv/bin/python - "$SCALE_FACTOR" "$WORKERS" "$RUNS" "$benchmark_file" "$OUTPUT" <<'PY'
+PYTHONPATH=scripts "$PYTHON_BIN" - "$SCALE_FACTOR" "$WORKERS" "$RUNS" "$benchmark_file" "$OUTPUT" <<'PY'
 import datetime as dt
 import pathlib
 import platform
