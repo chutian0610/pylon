@@ -92,7 +92,8 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 
 - Rust 1.85+
 - Docker Compose（本地使用 `docker-compose` 命令）
-- uv，`check_python.sh` 会用它临时提供锁定版本的 Python 依赖
+- uv，`check_python.sh` 会用它临时提供 `scripts/python-dependencies.txt`
+  中锁定版本的 Python 依赖
 - Python 虚拟环境 `.venv`，包含 `pyiceberg`、`pyarrow`、`duckdb`
 - 仓库根目录 `.env` 提供 `PYLON_MINIO_PASSWORD`
 
@@ -103,6 +104,7 @@ cargo test --workspace          # 集成测试含 DuckDB 对拍（PATH 上有 du
 ./scripts/cargo.sh clippy --workspace --all-targets -- -D warnings
 ./scripts/cargo.sh test --workspace
 ./scripts/check_python.sh
+./scripts/check_ci.sh
 ./scripts/check_env.sh
 ```
 
@@ -252,3 +254,4 @@ PYLON_M3_PORT_START=51000 PYLON_M3_KEEP_DATA=1 \
 并在 `workflow_dispatch` 上显式选择 SF0.01 或 SF1。PR 添加 `ci-m3`
 标签后，后续推送会运行小规模验收。workflow 会上传 acceptance 输出、
 基线报告和 worker 日志；验收失败会通过 gate step 让 schedule 运行保持可见。
+SF0.01 是已验证的 M3 语义验收规模下限；不要用更小的 scale factor 替代它。

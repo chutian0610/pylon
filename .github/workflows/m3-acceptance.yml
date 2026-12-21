@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       scale-factor:
-        description: TPC-H scale factor
+        description: "TPC-H scale factor (validated floor SF0.01)"
         required: true
         default: "0.01"
         type: choice
@@ -31,6 +31,8 @@ jobs:
         with:
           prefix-key: m3-acceptance
       - uses: astral-sh/setup-uv@v6
+        with:
+          cache-dependency-glob: scripts/python-dependencies.txt
       - name: Provision Python dependencies
         run: |
           uv venv .venv

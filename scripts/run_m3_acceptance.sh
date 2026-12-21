@@ -84,7 +84,8 @@ for index in $(seq 0 "$((WORKERS - 1))"); do
   WORKER_ENDPOINTS+=("$endpoint")
 done
 
-export PYLON_WORKERS="$(IFS=,; echo "${WORKER_ENDPOINTS[*]}")"
+PYLON_WORKERS="$(IFS=,; echo "${WORKER_ENDPOINTS[*]}")"
+export PYLON_WORKERS
 export PYLON_DATA_DIR="$DATA_DIR"
 for _ in $(seq 1 30); do
   if ./target/debug/pylon --check-workers >/dev/null 2>&1; then
