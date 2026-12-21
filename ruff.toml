@@ -14,4 +14,11 @@ ignore = [
 ]
 
 [lint.isort]
-known-first-party = ["duckdb_oracle", "generate_tpch", "generate_sf1_parquet", "test_duckdb_oracle", "tpch_queries"]
+known-first-party = [
+  "duckdb_oracle",
+  "generate_sf1_parquet",
+  "generate_tpch",
+  "m3_acceptance",
+  "test_duckdb_oracle",
+  "tpch_queries",
+]

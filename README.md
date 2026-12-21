@@ -242,11 +242,41 @@ bash scripts/run_m3_acceptance.sh --workers 2 --output docs/benchmarks/m3-sf1.md
 # 固定端口并保留数据目录
 PYLON_M3_PORT_START=51000 PYLON_M3_KEEP_DATA=1 \
   bash scripts/run_m3_acceptance.sh --workers 2
+
+# 只复测 Q1 和 Q13；数字可使用空格或逗号分隔
+bash scripts/run_m3_acceptance.sh --query 1 13
+
+# 检查解析后的查询选择；这是 CLI 防回归用的诊断入口
+bash scripts/run_m3_acceptance.sh --print-query-selection --query 1,13
+
+# 复用上一次验收保留的 Parquet 目录，并把失败日志放到指定目录
+bash scripts/run_m3_acceptance.sh \
+  --data-dir /tmp/pylon-m3-acceptance.example \
+  --log-dir /tmp/pylon-m3-acceptance.example-logs \
+  --query 1
 ```
 
 默认规模为 `1`，可用 `PYLON_TPCH_SCALE_FACTOR` 覆盖。结果中的数值行
 先做 decimal/浮点归一化，再按 SQL 语义比较行集合；因此 `ORDER BY` 键相同
 时的稳定顺序差异不会误报。
+
+`--data-dir` 会复用已包含全部 8 张表 Parquet 的目录；目录为空或不完整时
+仍会重新生成。`--log-dir` 固定 worker 与失败产物位置；未指定时默认使用
+`<data-dir>-failure-logs`，传 `--artifact-dir` 的 CI 流程则把失败产物放入
+同一 artifact 目录。查询失败时会写出每个 topology 的 stdout/stderr、
+worker 日志、DuckDB 归一化行、归一化行 TSV、`comparison.json` 和
+`summary.md`，并在摘要中直接给出第一个失败 topology 和第一个 mismatch。
+完整验收中的 worker 不可达或 JOIN 类型错误失败时，也会保留对应命令、
+Pylon stdout/stderr、`details.json` 和 `summary.md`。验收失败时会保留
+临时数据目录和默认日志目录。`--query` 只做选定查询的语义复测；完整
+Q1–Q22 默认验收仍包含 benchmark 报告、worker 不可达、JOIN 类型错误和
+exchange 内存限制测试。`--print-query-selection` 只解析并打印查询选择，
+不启动 worker 或生成数据。
+验收失败时会保留临时数据目录和默认日志目录。`--query` 只做选定查询的
+语义复测；完整 Q1–Q22 默认验收仍包含 benchmark 报告、worker 不可达、
+JOIN 类型错误和 exchange 内存限制测试。
+脚本生成的目录会记录 scale factor 元数据；复用时如果元数据与当前
+`PYLON_TPCH_SCALE_FACTOR` 不一致会直接失败。
 
 ### M3 定时验收（Issue #54）
 

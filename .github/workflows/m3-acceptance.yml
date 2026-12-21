@@ -49,6 +49,78 @@ jobs:
             --artifact-dir m3-artifacts \
             --output m3-artifacts/report.md \
             2>&1 | tee m3-artifacts/acceptance.log
+      - name: Verify query failure diagnostics
+        if: always() && steps.acceptance.outcome == 'failure'
+        run: |
+          query_failure=false
+          global_check_failure=false
+          if grep -Eq '^Q[0-9]+: FAIL' m3-artifacts/acceptance.log; then
+            query_failure=true
+          fi
+          if grep -Eq '^(worker-unreachable|join-type-error): FAIL' m3-artifacts/acceptance.log; then
+            global_check_failure=true
+          fi
+          if [[ "$query_failure" == false && "$global_check_failure" == false ]]; then
+            exit 0
+          fi
+
+          shopt -s nullglob
+          failure_dirs=(m3-artifacts/failures/*)
+          if (( ${#failure_dirs[@]} == 0 )); then
+            echo "M3 failure is missing failure directories" >&2
+            exit 1
+          fi
+
+          missing=0
+          for failure_dir in "${failure_dirs[@]}"; do
+            case "$(basename "$failure_dir")" in
+              Q*)
+                files=(
+                  comparison.json
+                  duckdb.tsv
+                  pylon-distributed.stderr
+                  pylon-distributed.stdout
+                  pylon-distributed.tsv
+                  pylon-local.stderr
+                  pylon-local.stdout
+                  pylon-local.tsv
+                  query.sql
+                  summary.md
+                )
+                ;;
+              join-type-error|worker-unreachable)
+                files=(command.txt details.json pylon.stderr pylon.stdout summary.md)
+                ;;
+              *)
+                echo "unexpected failure directory: $failure_dir" >&2
+                missing=1
+                continue
+                ;;
+            esac
+            for file in "${files[@]}"; do
+              case "$file" in
+                comparison.json|command.txt|details.json|query.sql|summary.md)
+                  if [[ ! -s "$failure_dir/$file" ]]; then
+                    echo "missing artifact: $failure_dir/$file" >&2
+                    missing=1
+                  fi
+                  ;;
+                *)
+                  if [[ ! -f "$failure_dir/$file" ]]; then
+                    echo "missing artifact: $failure_dir/$file" >&2
+                    missing=1
+                  fi
+                  ;;
+              esac
+            done
+          done
+
+          worker_logs=(m3-artifacts/worker-*.log)
+          if (( ${#worker_logs[@]} == 0 )); then
+            echo "missing worker output: m3-artifacts/worker-*.log" >&2
+            missing=1
+          fi
+          exit "$missing"
       - name: Upload acceptance artifacts
         if: always()
         uses: actions/upload-artifact@v4

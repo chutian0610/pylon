@@ -7,6 +7,21 @@ RUNS="${PYLON_BENCHMARK_RUNS:-1}"
 OUTPUT=""
 KEEP_DATA="${PYLON_M3_KEEP_DATA:-0}"
 ARTIFACT_DIR=""
+LOG_DIR_ARG=""
+DATA_DIR_ARG=""
+QUERY_NUMBERS=()
+QUERY_ARGUMENTS=()
+QUERY_SELECTED=0
+benchmark_file=""
+PRINT_QUERY_SELECTION=0
+PYTHON_BIN="${PYLON_M3_PYTHON:-}"
+if [[ -z "$PYTHON_BIN" ]]; then
+  if [[ -x .venv/bin/python ]]; then
+    PYTHON_BIN=".venv/bin/python"
+  else
+    PYTHON_BIN="python3"
+  fi
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -26,12 +41,64 @@ while [[ $# -gt 0 ]]; do
       ARTIFACT_DIR="$2"
       shift 2
       ;;
+    --log-dir)
+      LOG_DIR_ARG="$2"
+      shift 2
+      ;;
+    --data-dir)
+      DATA_DIR_ARG="$2"
+      shift 2
+      ;;
+    --print-query-selection)
+      PRINT_QUERY_SELECTION=1
+      shift
+      ;;
+    --query)
+      if [[ $# -lt 2 ]]; then
+        echo "--query requires at least one query number" >&2
+        exit 2
+      fi
+      QUERY_SELECTED=1
+      query_spec="$2"
+      shift 2
+      while [[ -n "$query_spec" ]]; do
+        value="${query_spec%%,*}"
+        QUERY_ARGUMENTS+=("$value")
+        if [[ "$query_spec" == *","* ]]; then
+          query_spec="${query_spec#*,}"
+        else
+          query_spec=""
+        fi
+      done
+      while [[ $# -gt 0 && "$1" =~ ^[0-9]+$ ]]; do
+        QUERY_ARGUMENTS+=("$1")
+        shift
+      done
+      if [[ -z "${QUERY_ARGUMENTS[*]:-}" ]]; then
+        echo "--query requires at least one query number" >&2
+        exit 2
+      fi
+      ;;
     *)
-      echo "usage: $0 [--workers N] [--runs N] [--output FILE] [--artifact-dir DIR]" >&2
+      echo "usage: $0 [--workers N] [--runs N] [--output FILE] [--artifact-dir DIR] [--log-dir DIR] [--data-dir DIR] [--query N [N ...]] [--print-query-selection]" >&2
       exit 2
       ;;
   esac
 done
+
+QUERY_SPEC="$(IFS=,; echo "${QUERY_ARGUMENTS[*]:-}")"
+if [[ "$QUERY_SELECTED" == 1 ]]; then
+  query_selection="$(PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
+    --print-query-selection \
+    --queries "$QUERY_SPEC")"
+  mapfile -t QUERY_NUMBERS <<< "$query_selection"
+else
+  QUERY_NUMBERS=()
+fi
+if [[ "$QUERY_SELECTED" == 1 && -n "$OUTPUT" ]]; then
+  echo "--output is only supported by full Q1-Q22 runs" >&2
+  exit 2
+fi
 
 if [[ "$WORKERS" -lt 1 ]]; then
   echo "workers must be at least 1" >&2
@@ -41,43 +108,97 @@ if [[ "$RUNS" -lt 1 ]]; then
   echo "runs must be at least 1" >&2
   exit 2
 fi
-if [[ -n "$ARTIFACT_DIR" ]]; then
-  mkdir -p "$ARTIFACT_DIR"
+if [[ "$PRINT_QUERY_SELECTION" == 1 ]]; then
+  PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
+    --print-query-selection \
+    --queries "$QUERY_SPEC"
+  exit 0
 fi
+has_tpch_data() {
+  local table
+  for table in customer lineitem nation orders partsupp part region supplier; do
+    if ! compgen -G "$1/$table/*.parquet" >/dev/null; then
+      return 1
+    fi
+  done
+}
 
-./scripts/cargo.sh build -p pylon -p pylon-worker
-./scripts/cargo.sh test -p pylon-distributed --test distributed_join \
-  join_exchange_memory_limit_returns_user_visible_error -- --exact
+validate_reused_scale_factor() {
+  PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
+    --validate-data-dir \
+    --data-dir "$1" \
+    --scale-factor "$SCALE_FACTOR"
+}
 
-DATA_DIR="$(mktemp -d /tmp/pylon-m3-acceptance.XXXXXX)"
-result_file="$(mktemp)"
-benchmark_file="$(mktemp)"
-PIDS=()
+if [[ -n "$DATA_DIR_ARG" ]]; then
+  DATA_DIR="$DATA_DIR_ARG"
+  DATA_DIR_IS_TEMP=0
+  mkdir -p "$DATA_DIR"
+  DATA_DIR="$(cd "$DATA_DIR" && pwd)"
+else
+  DATA_DIR="$(mktemp -d /tmp/pylon-m3-acceptance.XXXXXX)"
+  DATA_DIR_IS_TEMP=1
+fi
+if [[ -n "$LOG_DIR_ARG" ]]; then
+  LOG_DIR="$LOG_DIR_ARG"
+  LOG_DIR_IS_TEMP=0
+elif [[ -n "$ARTIFACT_DIR" ]]; then
+  LOG_DIR="$ARTIFACT_DIR"
+  LOG_DIR_IS_TEMP=0
+else
+  LOG_DIR="${DATA_DIR}-failure-logs"
+  LOG_DIR_IS_TEMP=1
+fi
+mkdir -p "$LOG_DIR"
+
 cleanup() {
-  for pid in "${PIDS[@]}"; do
+  status=$?
+  for pid in "${PIDS[@]:-}"; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
-  rm -f "$result_file" "$benchmark_file"
-  if [[ "$KEEP_DATA" != "1" ]]; then
+  if [[ -n "$benchmark_file" ]]; then
+    rm -f "$benchmark_file"
+  fi
+  if [[ "$DATA_DIR_IS_TEMP" == 1 && "$KEEP_DATA" != "1" && "$status" == 0 ]]; then
     rm -rf "$DATA_DIR"
+  fi
+  if [[ "$LOG_DIR_IS_TEMP" == 1 && "$status" == 0 ]]; then
+    rm -rf "$LOG_DIR"
   fi
 }
 trap cleanup EXIT
 
-PYTHONPATH=scripts .venv/bin/python scripts/generate_tpch.py \
-  --scale-factor "$SCALE_FACTOR" \
-  --parquet-output "$DATA_DIR" \
-  --files "$((WORKERS * 2))"
+./scripts/cargo.sh build -p pylon -p pylon-worker
+if [[ "${#QUERY_NUMBERS[@]}" -eq 0 ]]; then
+  ./scripts/cargo.sh test -p pylon-distributed --test distributed_join \
+    join_exchange_memory_limit_returns_user_visible_error -- --exact
+fi
+
+benchmark_file="$(mktemp)"
+PIDS=()
+
+if ! has_tpch_data "$DATA_DIR"; then
+  PYTHONPATH=scripts "$PYTHON_BIN" scripts/generate_tpch.py \
+    --scale-factor "$SCALE_FACTOR" \
+    --parquet-output "$DATA_DIR" \
+    --files "$((WORKERS * 2))"
+  cat > "$DATA_DIR/.pylon-m3-acceptance.json" <<JSON
+{"scale_factor": "$SCALE_FACTOR", "workers": "$WORKERS"}
+JSON
+else
+  if ! validate_reused_scale_factor "$DATA_DIR"; then
+    exit 2
+  fi
+  echo "Reusing M3 Parquet data: $DATA_DIR"
+fi
 
 PORT_START="${PYLON_M3_PORT_START:-$((RANDOM % 20000 + 20000))}"
 WORKER_ENDPOINTS=()
 for index in $(seq 0 "$((WORKERS - 1))"); do
   endpoint="127.0.0.1:$((PORT_START + index))"
   (
-    if [[ -n "$ARTIFACT_DIR" ]]; then
-      exec > "$ARTIFACT_DIR/worker-$index.log" 2>&1
-    fi
+    exec > "$LOG_DIR/worker-$index.log" 2>&1
     exec ./target/debug/pylon-worker --bind "$endpoint" --data-dir "$DATA_DIR"
   ) &
   PIDS+=("$!")
@@ -87,6 +208,7 @@ done
 PYLON_WORKERS="$(IFS=,; echo "${WORKER_ENDPOINTS[*]}")"
 export PYLON_WORKERS
 export PYLON_DATA_DIR="$DATA_DIR"
+QUERY_SPEC="$(IFS=,; echo "${QUERY_NUMBERS[*]:-}")"
 for _ in $(seq 1 30); do
   if ./target/debug/pylon --check-workers >/dev/null 2>&1; then
     break
@@ -95,127 +217,31 @@ for _ in $(seq 1 30); do
 done
 ./target/debug/pylon --check-workers >/dev/null
 
-: > "$result_file"
 : > "$benchmark_file"
 
-PYTHONPATH=scripts .venv/bin/python - "$result_file" "$benchmark_file" "$DATA_DIR" "$RUNS" <<'PY'
-import os
-import pathlib
-import subprocess
-import sys
-import time
+acceptance_failed=0
+if ! PYTHONPATH=scripts "$PYTHON_BIN" scripts/m3_acceptance.py \
+  --data-dir "$DATA_DIR" \
+  --log-dir "$LOG_DIR" \
+  --runs "$RUNS" \
+  --queries "$QUERY_SPEC" \
+  --benchmark-output "$benchmark_file"; then
+  acceptance_failed=1
+fi
 
-import duckdb
-from duckdb_oracle import (
-    compare_rows,
-    normalize_engine_rows,
-    normalized_rows,
-    parse_pylon_rows,
-)
-from tpch_queries import QUERIES, TABLE_NAMES
+if [[ "$acceptance_failed" == 1 ]]; then
+  echo "M3 acceptance failed. Preserved data: $DATA_DIR" >&2
+  echo "M3 acceptance failed. Preserved failure logs: $LOG_DIR" >&2
+  exit 1
+fi
 
-result_path = pathlib.Path(sys.argv[1])
-benchmark_path = pathlib.Path(sys.argv[2])
-data_dir = pathlib.Path(sys.argv[3])
-runs = int(sys.argv[4])
-failed = []
+if [[ "${#QUERY_NUMBERS[@]}" -gt 0 ]]; then
+  printf '\nM3 subset acceptance complete (%s worker, SF %s, queries: %s).\n' \
+    "$WORKERS" "$SCALE_FACTOR" "$QUERY_SPEC"
+  exit 0
+fi
 
-
-def run_pylon(*arguments: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["./target/debug/pylon", *arguments],
-        text=True,
-        capture_output=True,
-        timeout=300,
-    )
-
-
-connection = duckdb.connect()
-for table in TABLE_NAMES:
-    glob = str(data_dir / table / "*.parquet").replace("'", "''")
-    connection.execute(
-        f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_parquet('{glob}')"
-    )
-
-for number in range(1, 23):
-    sql = QUERIES[number].sql
-    local = run_pylon(sql)
-    distributed = run_pylon("--remote", sql)
-    local_rows = sorted(normalize_engine_rows(parse_pylon_rows(local.stdout)))
-    distributed_rows = sorted(normalize_engine_rows(parse_pylon_rows(distributed.stdout)))
-    oracle_rows = sorted(normalized_rows(connection.execute(sql).fetchall()))
-    local_matches_oracle = compare_rows(local_rows, oracle_rows)
-    distributed_matches_oracle = compare_rows(distributed_rows, oracle_rows)
-    if (
-        local.returncode != 0
-        or distributed.returncode != 0
-        or not local_matches_oracle
-        or not distributed_matches_oracle
-        or local_rows != distributed_rows
-    ):
-        failed.append(number)
-        print(f"Q{number}: FAIL")
-        print(f"  local exit: {local.returncode}")
-        if local.stderr:
-            print(f"  local error: {local.stderr.strip()}")
-        print(f"  distributed exit: {distributed.returncode}")
-        if distributed.stderr:
-            print(f"  distributed error: {distributed.stderr.strip()}")
-        print(f"  local matches duckdb: {local_matches_oracle}")
-        print(f"  distributed matches duckdb: {distributed_matches_oracle}")
-        print(f"  local matches distributed: {local_rows == distributed_rows}")
-        print(f"  duckdb rows={len(oracle_rows)}")
-    else:
-        print(f"Q{number}: PASS")
-        for topology, prefix in (("local", ()), ("distributed", ("--remote",))):
-            values = []
-            for _ in range(runs):
-                start = time.perf_counter_ns()
-                run_pylon(*prefix, sql)
-                values.append((time.perf_counter_ns() - start) / 1_000_000)
-            with benchmark_path.open("a", encoding="utf-8") as benchmark:
-                benchmark.write(
-                    "".join(f"{topology}\t{number}\t{value:.3f}\n" for value in values)
-                )
-
-unreachable = subprocess.run(
-    ["./target/debug/pylon", "--remote", "SELECT 1"],
-    text=True,
-    capture_output=True,
-    timeout=30,
-    env={
-        **os.environ,
-        "PYLON_WORKERS": "127.0.0.1:1",
-        "PYLON_DATA_DIR": str(data_dir),
-    },
-)
-if unreachable.returncode == 0 or not unreachable.stderr.strip():
-    failed.append("unreachable-worker")
-    print("worker-unreachable: FAIL")
-elif "worker 127.0.0.1:1 is unreachable" not in unreachable.stderr:
-    failed.append("unreachable-worker")
-    print("worker-unreachable: FAIL")
-else:
-    print("worker-unreachable: PASS")
-
-join_error = run_pylon(
-    "SELECT n.n_name FROM nation JOIN region ON n_nationkey = r_name"
-)
-if (
-    join_error.returncode == 0
-    or "cannot compare Int64 with Utf8" not in join_error.stderr
-):
-    failed.append("join-type-error")
-    print("join-type-error: FAIL")
-else:
-    print("join-type-error: PASS")
-
-if failed:
-    raise SystemExit(1)
-result_path.write_text("PASS\n", encoding="utf-8")
-PY
-
-PYTHONPATH=scripts .venv/bin/python - "$SCALE_FACTOR" "$WORKERS" "$RUNS" "$benchmark_file" "$OUTPUT" <<'PY'
+PYTHONPATH=scripts "$PYTHON_BIN" - "$SCALE_FACTOR" "$WORKERS" "$RUNS" "$benchmark_file" "$OUTPUT" <<'PY'
 import datetime as dt
 import pathlib
 import platform

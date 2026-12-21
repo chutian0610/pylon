@@ -15,5 +15,6 @@ UV_PYTHON_ARGS=(
 uvx "ruff==${RUFF_VERSION}" check scripts/
 uvx "ruff==${RUFF_VERSION}" format --check scripts/
 "${UV_PYTHON_ARGS[@]}" scripts/test_duckdb_oracle.py
+"${UV_PYTHON_ARGS[@]}" scripts/test_m3_acceptance.py
 ./scripts/cargo.sh build -p pylon
 "${UV_PYTHON_ARGS[@]}" scripts/duckdb_oracle.py --check-capabilities
