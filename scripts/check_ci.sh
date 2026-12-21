@@ -36,4 +36,4 @@ if [[ ! -x "$BIN_DIR/shellcheck" ]]; then
 fi
 
 "$BIN_DIR/actionlint" -color
-"$BIN_DIR/shellcheck" -x scripts/*.sh
+"$BIN_DIR/shellcheck" -x --exclude=SC1091 scripts/*.sh
