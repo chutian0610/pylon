@@ -1,0 +1,123 @@
+crates/pylon-plan/src/lower.rs
+  s_f6496dd23ba4e0::t_4dbf01e014f66b 1492,1528
+crates/pylon-plan/tests/plan.rs
+  s_f6496dd23ba4e0::t_8f73a033a6e44e 10-11,108-110,116-140,142-146,152-161,168-176
+  s_f6496dd23ba4e0::t_dc76f7c8c72eeb 111-115,141,147-151,162-167
+  s_f6496dd23ba4e0::t_0244e0e10712d6 177
+crates/pylon-plan/src/logical.rs
+  s_f6496dd23ba4e0::t_4dbf01e014f66b 90
+crates/pylon-plan/src/partial.rs
+  s_f6496dd23ba4e0::t_2a6d6b4e1b36ac 26-35,37-45
+  s_f6496dd23ba4e0::t_2890ae4d345a52 36
+  s_f6496dd23ba4e0::t_023d566b2cbb55 96,104
+  s_f6496dd23ba4e0::t_37d95de7685645 144-157
+  s_f6496dd23ba4e0::t_3da9697bc00d67 158-170
+  s_f6496dd23ba4e0::t_929fc3ac73e555 303,306,325-327
+  s_f6496dd23ba4e0::t_2ee7c142503605 63,108,132,224
+  s_f6496dd23ba4e0::t_4dbf01e014f66b 1-4,7-25,46-52,54-55,57-62,64-67,70-74,76-80,82-94,98-103,105-107,109-131,133-143,171,180-222,225,227-260,268-269,272-273,276-277,280-281,286-299,318-319,323,336
+  s_f6496dd23ba4e0::t_987615e4c2fb59 320-321
+  s_f6496dd23ba4e0::t_0e634884c2cb37 223
+  s_f6496dd23ba4e0::t_8dffdc98ac3643 267,271,275,279,284-285,302,304-305,307,315,317
+  s_f6496dd23ba4e0::t_5fddcaeb9014ad 53,75,81,226
+  s_f6496dd23ba4e0::t_2346ddbcdf1b3b 5-6,56,68-69,261-266,270,274,278,282-283,300-301,308-314,316,322,324,328-335
+  s_f6496dd23ba4e0::t_bd918e5ad73a57 172-179
+  s_f6496dd23ba4e0::t_dc76f7c8c72eeb 95,97
+crates/pylon-exec/tests/exec.rs
+  s_f6496dd23ba4e0::t_0e87814dcd7960 826
+  s_f6496dd23ba4e0::t_623fdb11ca22a3 825
+crates/pylon-distributed/src/lib.rs
+  s_f6496dd23ba4e0::t_3e8484a3edce40 303-304,1502-1505
+  s_f6496dd23ba4e0::t_623fdb11ca22a3 1137-1138,1506-1507
+  s_f6496dd23ba4e0::t_d344d0626670c4 63,75
+  s_f6496dd23ba4e0::t_2037be15674392 321,373
+crates/pylon-distributed/tests/typed_partial_aggregate.rs
+  s_f6496dd23ba4e0::t_dc76f7c8c72eeb 39-42,46,48-49,60
+  s_f6496dd23ba4e0::t_254a794b1da70b 1-4,7-38,43-45,50-59,62
+  s_f6496dd23ba4e0::t_b5709f5f45d04d 5,47,61
+  s_f6496dd23ba4e0::t_361e6a1f140df2 6
+crates/pylon-plan/Cargo.toml
+  s_f6496dd23ba4e0::t_2346ddbcdf1b3b 10
+  s_f6496dd23ba4e0::t_4dbf01e014f66b 14-15
+crates/pylon-plan/src/lib.rs
+  s_f6496dd23ba4e0::t_4dbf01e014f66b 15,30-31,34
+  s_f6496dd23ba4e0::t_929fc3ac73e555 32-33
+crates/pylon-exec/src/lib.rs
+  s_f6496dd23ba4e0::t_2987eda957af9a 1919-1935,1977-1980,2029-2032,2038,2238
+  s_f6496dd23ba4e0::t_538079e1eb39b5 1903-1908
+  s_f6496dd23ba4e0::t_885931bf196415 1981,1984-1993,1997-2026,2033-2035,2043-2044,2046-2054,2058-2064,2068-2074,2078-2084,2088-2101,2107-2109
+  s_f6496dd23ba4e0::t_493a4b5a0b5e51 2231
+  s_f6496dd23ba4e0::t_431bdfe8ccd29f 42,45,871-874,928-932,1049-1051
+  s_f6496dd23ba4e0::t_dc76f7c8c72eeb 43-44,557-560,2136-2140,2145-2151
+  s_f6496dd23ba4e0::t_b1017e88ee307b 2028
+  s_f6496dd23ba4e0::t_929fc3ac73e555 1994-1996
+  s_f6496dd23ba4e0::t_a4387353a2c970 1983
+  s_ff5d148280dd3d::t_9254985b02c706 1982
+Cargo.lock
+  s_f6496dd23ba4e0::t_4dc29f512c671c 3169-3170
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "8b8358e2c30447ad5043bc8aa21aa5533f77bef0",
+  "prompts": {},
+  "sessions": {
+    "s_f6496dd23ba4e0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2977d-40bf-7883-a8b8-377c1b76b570",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    },
+    "s_ff5d148280dd3d": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "0cdd1f33-cfca-4817-b01a-29455238a44a",
+        "model": "antchat/Ling-3.2-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_023d566b2cbb55": 24,
+    "t_0e634884c2cb37": 24,
+    "t_0e87814dcd7960": 24,
+    "t_1d05646adb3ef5": 24,
+    "t_2037be15674392": 24,
+    "t_2346ddbcdf1b3b": 24,
+    "t_254a794b1da70b": 24,
+    "t_2890ae4d345a52": 24,
+    "t_2987eda957af9a": 24,
+    "t_2a6d6b4e1b36ac": 24,
+    "t_2ee7c142503605": 24,
+    "t_342c5a3ed1805d": 24,
+    "t_361e6a1f140df2": 24,
+    "t_37d95de7685645": 24,
+    "t_3da9697bc00d67": 24,
+    "t_3e8484a3edce40": 24,
+    "t_431bdfe8ccd29f": 24,
+    "t_493a4b5a0b5e51": 24,
+    "t_4dbf01e014f66b": 24,
+    "t_538079e1eb39b5": 24,
+    "t_5fddcaeb9014ad": 24,
+    "t_623fdb11ca22a3": 24,
+    "t_637e4e936dde17": 24,
+    "t_85b00be7ac883d": 24,
+    "t_885931bf196415": 24,
+    "t_8dffdc98ac3643": 24,
+    "t_8f73a033a6e44e": 24,
+    "t_929fc3ac73e555": 24,
+    "t_987615e4c2fb59": 24,
+    "t_a4387353a2c970": 24,
+    "t_b1017e88ee307b": 24,
+    "t_b165e43dc05ac6": 24,
+    "t_b5709f5f45d04d": 24,
+    "t_bd918e5ad73a57": 24,
+    "t_c136f8d42c0c31": 24,
+    "t_d344d0626670c4": 24,
+    "t_dc76f7c8c72eeb": 24,
+    "t_e68f2f31184c6a": 24,
+    "t_f1a86f7311e7f5": 24,
+    "t_fd338afe90ccfa": 24
+  }
+}
