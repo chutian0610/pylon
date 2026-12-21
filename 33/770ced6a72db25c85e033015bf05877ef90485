@@ -1,0 +1,34 @@
+crates/pylon-plan/src/partial.rs
+  s_f6496dd23ba4e0::t_e42e6970ee9c56 60,90,98,102,106,110,114,120,124,155,167,215
+  s_f6496dd23ba4e0::t_ca7600f6c95741 237-239
+crates/pylon-plan/tests/plan.rs
+  s_f6496dd23ba4e0::t_1a6053484df45c 7,9,113,128,146-198,208-234,240
+  s_f6496dd23ba4e0::t_5800fab9e1bf40 11-12
+  s_f6496dd23ba4e0::t_f9c3b5cdc8827f 199-207,235-239
+  s_f6496dd23ba4e0::t_91476d057d0009 241
+CONTEXT.md
+  s_f6496dd23ba4e0::t_1a6053484df45c 18-22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "33770ced6a72db25c85e033015bf05877ef90485",
+  "prompts": {},
+  "sessions": {
+    "s_f6496dd23ba4e0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2977d-40bf-7883-a8b8-377c1b76b570",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1a6053484df45c": 31,
+    "t_5800fab9e1bf40": 31,
+    "t_ca7600f6c95741": 31,
+    "t_e42e6970ee9c56": 31,
+    "t_f9c3b5cdc8827f": 31
+  }
+}
