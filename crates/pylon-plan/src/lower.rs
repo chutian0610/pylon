@@ -1489,6 +1489,7 @@ fn collect_agg_calls(
                     distinct: false,
                     name: "count(*)".into(),
                     data_type: DataType::Int64,
+                    partial_role: None,
                 });
                 asts.push(ast.clone());
             }
@@ -1524,6 +1525,7 @@ fn collect_agg_calls(
                     distinct: *distinct,
                     name,
                     data_type,
+                    partial_role: None,
                 });
                 asts.push(ast.clone());
             }

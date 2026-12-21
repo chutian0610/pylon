@@ -60,6 +60,7 @@ pub enum WireOperator {
 pub struct WireAggregateSpec {
     pub keys: Vec<pylon_expr::serde::WireExpr>,
     pub aggs: Vec<WireAggExpr>,
+    pub partial_aggregate: pylon_plan::PartialAggregateEnvelope,
     pub schema: Vec<u8>,
 }
 
@@ -71,6 +72,7 @@ pub struct WireAggExpr {
     pub distinct: bool,
     pub name: String,
     pub data_type: pylon_expr::serde::WireDataType,
+    pub partial_role: Option<pylon_plan::PartialAggregateRole>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -298,6 +300,8 @@ fn wire_aggregate_spec(
             .map(pylon_expr::serde::WireExpr::try_from)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|error| FragmentError::Encode(error.to_string()))?,
+        partial_aggregate: pylon_plan::partial_aggregate_envelope(spec)
+            .map_err(|error| FragmentError::Encode(error.to_string()))?,
         aggs: spec
             .aggs
             .iter()
@@ -314,6 +318,7 @@ fn wire_aggregate_spec(
                     name: agg.name.clone(),
                     data_type: pylon_expr::serde::WireDataType::try_from(&agg.data_type)
                         .map_err(|error| FragmentError::Encode(error.to_string()))?,
+                    partial_role: agg.partial_role,
                 })
             })
             .collect::<std::result::Result<Vec<_>, _>>()?,
@@ -365,6 +370,7 @@ fn local_aggregate_spec(
                         distinct: agg.distinct,
                         name: agg.name.clone(),
                         data_type: wire_data_type(&agg.data_type)?,
+                        partial_role: agg.partial_role,
                     })
                 },
             )
@@ -1128,7 +1134,8 @@ pub fn execute_partial_fragment(
     };
     let mut pipeline = pipeline;
     pipeline.aggregate = Some(spec.clone());
-    pipeline.output_schema = pylon_exec::partial_aggregate_schema(&spec);
+    pipeline.output_schema = pylon_plan::partial_aggregate_schema(&spec)
+        .map_err(|error| FragmentError::Execute(error.to_string()))?;
     pipeline.post_aggregate_projection = None;
     PipelineDriver::default()
         .run(&pipeline)
@@ -1492,8 +1499,12 @@ async fn run_distributed_aggregate_pipeline(
     let num_workers = endpoints.len();
     let post_aggregate_projection = pipeline.post_aggregate_projection.clone();
     let mut partial_pipeline = pipeline;
-    partial_pipeline.aggregate = Some(pylon_exec::partial_aggregate_spec(&spec));
-    partial_pipeline.output_schema = pylon_exec::partial_aggregate_schema(&spec);
+    partial_pipeline.aggregate = Some(
+        pylon_plan::partial_aggregate_spec(&spec)
+            .map_err(|error| FragmentError::Execute(error.to_string()))?,
+    );
+    partial_pipeline.output_schema = pylon_plan::partial_aggregate_schema(&spec)
+        .map_err(|error| FragmentError::Execute(error.to_string()))?;
     partial_pipeline.post_aggregate_projection = None;
     let full_fragment = decode_fragment(&encode_fragment(&partial_pipeline, &[])?)?;
     let total_files = full_fragment.files.len();

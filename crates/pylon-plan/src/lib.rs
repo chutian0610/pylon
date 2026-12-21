@@ -12,6 +12,7 @@
 
 pub mod logical;
 mod lower;
+pub mod partial;
 pub mod render;
 mod rules;
 
@@ -26,6 +27,11 @@ use pylon_table::{ScanPlan, TableError, TableFormat, normalize_projection};
 pub use logical::AggExpr;
 use logical::{LogicalPlan, subtree_has_join};
 use lower::SubqueryLogicalPlan;
+pub use partial::{
+    PARTIAL_AGGREGATE_METADATA_KEY, PartialAggKind, PartialAggregateEnvelope,
+    PartialAggregateField, PartialAggregateRole, PartialAggregateValue, partial_aggregate_envelope,
+    partial_aggregate_schema, partial_aggregate_spec,
+};
 pub use pylon_expr::{SharedBool, SharedList, SharedScalar};
 
 /// 物理计划：一条线性 Push Pipeline。执行器（pylon-exec）直接消费。

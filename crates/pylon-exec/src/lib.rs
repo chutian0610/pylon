@@ -39,7 +39,10 @@ use arrow::datatypes::{DataType, Schema};
 use arrow::row::{RowConverter, SortField};
 use async_channel::Receiver;
 use pylon_expr::{BinaryOp, Expr, Scalar, scalar_at};
-use pylon_plan::{AggExpr, JoinSpec, Operator, Pipeline};
+use pylon_plan::{
+    AggExpr, JoinSpec, Operator, PartialAggKind, PartialAggregateEnvelope, PartialAggregateRole,
+    Pipeline,
+};
 use pylon_sql::{AggFunc, Direction};
 
 use pipeline::Sink;
@@ -551,7 +554,10 @@ fn build_aggregate_arrays(
 #[allow(clippy::result_large_err)]
 fn build_aggregate_array(agg: &AggExpr, values: &[&AggValue]) -> Result<ArrayRef, ExecError> {
     match agg.func {
-        AggFunc::Count if is_partial_distinct_count(agg) => {
+        AggFunc::Count
+            if agg.partial_role
+                == Some(PartialAggregateRole::Output(PartialAggKind::CountDistinct)) =>
+        {
             Ok(Arc::new(arrow::array::BinaryArray::from_iter_values(
                 values
                     .iter()
@@ -862,7 +868,10 @@ impl HashAggregateState {
             .enumerate()
             .map(
                 |(agg_index, agg)| -> Result<Option<arrow::row::Rows>, ExecError> {
-                    if !agg.distinct || is_partial_distinct_payload(agg) {
+                    if !agg.distinct
+                        || agg.partial_role
+                            == Some(PartialAggregateRole::Payload(PartialAggKind::CountDistinct))
+                    {
                         return Ok(None);
                     }
                     let Some(array) = arg_arrays[agg_index].as_ref() else {
@@ -916,7 +925,11 @@ impl HashAggregateState {
                         if let Some(array) = &arg_arrays[agg_index] {
                             if !array.is_null(row) {
                                 if agg.distinct {
-                                    if is_partial_distinct_payload(agg) {
+                                    if agg.partial_role
+                                        == Some(PartialAggregateRole::Payload(
+                                            PartialAggKind::CountDistinct,
+                                        ))
+                                    {
                                         let values = array
                                             .as_any()
                                             .downcast_ref::<arrow::array::BinaryArray>()
@@ -1033,7 +1046,9 @@ impl HashAggregateState {
                 .iter()
                 .map(|agg| {
                     if agg.func == AggFunc::Count {
-                        if is_partial_distinct_count(agg) {
+                        if agg.partial_role
+                            == Some(PartialAggregateRole::Output(PartialAggKind::CountDistinct))
+                        {
                             Arc::new(arrow::array::BinaryArray::from_iter_values([
                                 Vec::<u8>::new(),
                             ])) as ArrayRef
@@ -1834,30 +1849,6 @@ fn compute_loop(
     }
 }
 
-/// Partial aggregate 输出的中间列名。
-const PARTIAL_COUNT_COLUMN: &str = "pylon_count";
-const PARTIAL_SUM_COLUMN: &str = "pylon_sum";
-const PARTIAL_MIN_COLUMN: &str = "pylon_min";
-const PARTIAL_MAX_COLUMN: &str = "pylon_max";
-const PARTIAL_AVG_SUM_COLUMN: &str = "pylon_avg_sum";
-const PARTIAL_AVG_COUNT_COLUMN: &str = "pylon_avg_count";
-const PARTIAL_DISTINCT_COLUMN: &str = "pylon_distinct";
-
-fn is_partial_distinct_count(agg: &pylon_plan::AggExpr) -> bool {
-    agg.func == AggFunc::Count
-        && agg.distinct
-        && agg.name == PARTIAL_DISTINCT_COLUMN
-        && agg.data_type == DataType::Binary
-}
-
-fn is_partial_distinct_payload(agg: &pylon_plan::AggExpr) -> bool {
-    agg.distinct
-        && agg.arg.as_ref().is_some_and(|arg| match arg {
-            pylon_expr::Expr::Column { name, .. } => name.as_ref() == PARTIAL_DISTINCT_COLUMN,
-            _ => false,
-        })
-}
-
 #[allow(clippy::result_large_err)]
 fn encode_distinct_blob(
     distinct: Option<&std::collections::HashSet<Vec<u8>>>,
@@ -1902,70 +1893,6 @@ fn decode_distinct_blob(mut blob: &[u8]) -> Result<Vec<Vec<u8>>, ExecError> {
     Ok(values)
 }
 
-/// Partial aggregate 输出的中间 schema：keys 原样在前，聚合输出展开为中间列。
-pub fn partial_aggregate_schema(spec: &pylon_plan::AggregateSpec) -> arrow::datatypes::SchemaRef {
-    let mut fields = spec
-        .keys
-        .iter()
-        .enumerate()
-        .map(|(index, key)| {
-            arrow::datatypes::Field::new(format!("pylon_key_{index}"), key.data_type(), true)
-        })
-        .collect::<Vec<_>>();
-    for agg in &spec.aggs {
-        match agg.func {
-            AggFunc::Count => fields.push(arrow::datatypes::Field::new(
-                if agg.distinct {
-                    PARTIAL_DISTINCT_COLUMN
-                } else {
-                    PARTIAL_COUNT_COLUMN
-                },
-                if agg.distinct {
-                    DataType::Binary
-                } else {
-                    DataType::Int64
-                },
-                true,
-            )),
-            AggFunc::Sum => fields.push(arrow::datatypes::Field::new(
-                PARTIAL_SUM_COLUMN,
-                agg.data_type.clone(),
-                true,
-            )),
-            AggFunc::Min => fields.push(arrow::datatypes::Field::new(
-                PARTIAL_MIN_COLUMN,
-                agg.data_type.clone(),
-                true,
-            )),
-            AggFunc::Max => fields.push(arrow::datatypes::Field::new(
-                PARTIAL_MAX_COLUMN,
-                agg.data_type.clone(),
-                true,
-            )),
-            AggFunc::Avg => {
-                let sum_type = avg_sum_type(agg);
-                fields.push(arrow::datatypes::Field::new(
-                    PARTIAL_AVG_SUM_COLUMN,
-                    sum_type,
-                    true,
-                ));
-                fields.push(arrow::datatypes::Field::new(
-                    PARTIAL_AVG_COUNT_COLUMN,
-                    DataType::Int64,
-                    true,
-                ));
-            }
-        }
-    }
-    Arc::new(Schema::new(fields))
-}
-
-fn avg_sum_type(agg: &AggExpr) -> DataType {
-    agg.arg
-        .as_ref()
-        .map_or(DataType::Null, |arg| arg.data_type())
-}
-
 /// 执行 partial aggregate 并输出中间 schema。
 #[allow(clippy::result_large_err)]
 pub fn execute_partial_aggregate(
@@ -1973,79 +1900,14 @@ pub fn execute_partial_aggregate(
     spec: &pylon_plan::AggregateSpec,
     driver: &PipelineDriver,
 ) -> Result<Vec<RecordBatch>, ExecError> {
-    pipeline.aggregate = Some(partial_aggregate_spec(spec));
-    pipeline.output_schema = partial_aggregate_schema(spec);
+    pipeline.aggregate = Some(
+        pylon_plan::partial_aggregate_spec(spec)
+            .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))?,
+    );
+    pipeline.output_schema = pylon_plan::partial_aggregate_schema(spec)
+        .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))?;
     pipeline.post_aggregate_projection = None;
     driver.run(&pipeline)
-}
-
-pub fn partial_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> pylon_plan::AggregateSpec {
-    let mut aggs = Vec::new();
-    for agg in &spec.aggs {
-        match agg.func {
-            AggFunc::Count => aggs.push(AggExpr {
-                func: AggFunc::Count,
-                arg: if agg.distinct { agg.arg.clone() } else { None },
-                distinct: agg.distinct,
-                name: if agg.distinct {
-                    PARTIAL_DISTINCT_COLUMN.to_string()
-                } else {
-                    PARTIAL_COUNT_COLUMN.to_string()
-                },
-                data_type: if agg.distinct {
-                    DataType::Binary
-                } else {
-                    DataType::Int64
-                },
-            }),
-            AggFunc::Sum => aggs.push(AggExpr {
-                func: AggFunc::Sum,
-                arg: agg.arg.clone(),
-                distinct: false,
-                name: PARTIAL_SUM_COLUMN.to_string(),
-                data_type: agg.data_type.clone(),
-            }),
-            AggFunc::Min => aggs.push(AggExpr {
-                func: AggFunc::Min,
-                arg: agg.arg.clone(),
-                distinct: false,
-                name: PARTIAL_MIN_COLUMN.to_string(),
-                data_type: agg.data_type.clone(),
-            }),
-            AggFunc::Max => aggs.push(AggExpr {
-                func: AggFunc::Max,
-                arg: agg.arg.clone(),
-                distinct: false,
-                name: PARTIAL_MAX_COLUMN.to_string(),
-                data_type: agg.data_type.clone(),
-            }),
-            AggFunc::Avg => {
-                aggs.push(AggExpr {
-                    func: AggFunc::Sum,
-                    arg: agg.arg.clone(),
-                    distinct: false,
-                    name: PARTIAL_AVG_SUM_COLUMN.to_string(),
-                    data_type: avg_sum_type(agg),
-                });
-                aggs.push(AggExpr {
-                    func: AggFunc::Count,
-                    arg: agg.arg.clone(),
-                    distinct: false,
-                    name: PARTIAL_AVG_COUNT_COLUMN.to_string(),
-                    data_type: DataType::Int64,
-                });
-            }
-        }
-    }
-    let mut keys = Vec::with_capacity(spec.keys.len());
-    for key in &spec.keys {
-        keys.push(key.clone());
-    }
-    pylon_plan::AggregateSpec {
-        keys,
-        aggs,
-        schema: partial_aggregate_schema(spec),
-    }
 }
 
 /// 合并 partial aggregate 中间批次为最终结果。
@@ -2054,7 +1916,23 @@ pub fn merge_partial_aggregate(
     spec: &pylon_plan::AggregateSpec,
     batches: Vec<RecordBatch>,
 ) -> Result<Vec<RecordBatch>, ExecError> {
-    let merge = merge_aggregate_spec(spec);
+    let envelope = PartialAggregateEnvelope::try_from(spec)
+        .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))?;
+    for batch in &batches {
+        let Some(received) = PartialAggregateEnvelope::from_schema(batch.schema().as_ref())
+            .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))?
+        else {
+            return Err(ExecError::Operator(
+                "Aggregate: partial batch is missing a typed envelope".into(),
+            ));
+        };
+        if received != envelope {
+            return Err(ExecError::Operator(
+                "Aggregate: partial batch envelope does not match aggregate spec".into(),
+            ));
+        }
+    }
+    let merge = merge_aggregate_spec(spec, &envelope)?;
     let state = HashAggregateState::new(&merge.spec);
     for batch in &batches {
         state.update(batch)?;
@@ -2096,121 +1974,139 @@ struct MergeAggregate {
     post_projection: Option<(Vec<Expr>, SchemaRef)>,
 }
 
+fn avg_sum_type(agg: &AggExpr) -> DataType {
+    agg.arg
+        .as_ref()
+        .map_or(DataType::Null, |arg| arg.data_type())
+}
+
+#[allow(clippy::result_large_err)]
+fn wire_data_type(value: &pylon_expr::serde::WireDataType) -> Result<DataType, ExecError> {
+    DataType::try_from(value.clone())
+        .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))
+}
+
+#[allow(clippy::result_large_err)]
+fn next_partial_value<'envelope>(
+    values: &mut std::slice::Iter<'envelope, pylon_plan::PartialAggregateValue>,
+    expected: PartialAggKind,
+) -> Result<&'envelope pylon_plan::PartialAggregateValue, ExecError> {
+    let value = values
+        .next()
+        .ok_or_else(|| ExecError::Internal(format!("partial envelope is missing {expected:?}")))?;
+    if value.kind != expected {
+        return Err(ExecError::Internal(format!(
+            "partial envelope expected {expected:?}, found {:?}",
+            value.kind
+        )));
+    }
+    Ok(value)
+}
+
+#[allow(clippy::result_large_err)]
+fn merge_payload_agg(
+    value: &pylon_plan::PartialAggregateValue,
+    column: usize,
+    name: impl Into<String>,
+    data_type: DataType,
+) -> Result<AggExpr, ExecError> {
+    Ok(AggExpr {
+        func: value.kind.merge_func(),
+        arg: Some(Expr::column(
+            column,
+            value.field.name.as_str(),
+            wire_data_type(&value.field.data_type)?,
+        )),
+        distinct: value.kind == PartialAggKind::CountDistinct,
+        name: name.into(),
+        data_type,
+        partial_role: Some(PartialAggregateRole::Payload(value.kind)),
+    })
+}
+
 /// 由 final spec 构造对 partial 中间 schema 的 merge spec。
-fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
-    let keys = spec
-        .keys
-        .iter()
-        .enumerate()
-        .map(|(index, key)| Expr::column(index, &format!("pylon_key_{index}"), key.data_type()))
-        .collect::<Vec<_>>();
+#[allow(clippy::result_large_err)]
+fn merge_aggregate_spec(
+    spec: &pylon_plan::AggregateSpec,
+    envelope: &PartialAggregateEnvelope,
+) -> Result<MergeAggregate, ExecError> {
+    let keys = envelope
+        .key_expressions()
+        .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))?;
     let mut merge_aggs = Vec::new();
     let mut column = spec.keys.len();
+    let mut values = envelope.values.iter();
     let mut needs_avg_projection = false;
     for agg in &spec.aggs {
         match agg.func {
             AggFunc::Count => {
-                if agg.distinct {
-                    merge_aggs.push(AggExpr {
-                        func: AggFunc::Count,
-                        arg: Some(Expr::column(
-                            column,
-                            PARTIAL_DISTINCT_COLUMN,
-                            DataType::Binary,
-                        )),
-                        distinct: true,
-                        name: agg.name.clone(),
-                        data_type: DataType::Int64,
-                    });
+                let expected = if agg.distinct {
+                    PartialAggKind::CountDistinct
                 } else {
-                    merge_aggs.push(AggExpr {
-                        func: AggFunc::Sum,
-                        arg: Some(Expr::column(column, PARTIAL_COUNT_COLUMN, DataType::Int64)),
-                        distinct: false,
-                        name: agg.name.clone(),
-                        data_type: DataType::Int64,
-                    });
-                }
+                    PartialAggKind::Count
+                };
+                let value = next_partial_value(&mut values, expected)?;
+                merge_aggs.push(merge_payload_agg(
+                    value,
+                    column,
+                    agg.name.clone(),
+                    DataType::Int64,
+                )?);
                 column += 1;
             }
             AggFunc::Sum => {
-                merge_aggs.push(AggExpr {
-                    func: AggFunc::Sum,
-                    arg: Some(Expr::column(
-                        column,
-                        PARTIAL_SUM_COLUMN,
-                        agg.data_type.clone(),
-                    )),
-                    distinct: false,
-                    name: agg.name.clone(),
-                    data_type: agg.data_type.clone(),
-                });
+                let value = next_partial_value(&mut values, PartialAggKind::Sum)?;
+                merge_aggs.push(merge_payload_agg(
+                    value,
+                    column,
+                    agg.name.clone(),
+                    agg.data_type.clone(),
+                )?);
                 column += 1;
             }
             AggFunc::Min => {
-                merge_aggs.push(AggExpr {
-                    func: AggFunc::Min,
-                    arg: Some(Expr::column(
-                        column,
-                        PARTIAL_MIN_COLUMN,
-                        agg.data_type.clone(),
-                    )),
-                    distinct: false,
-                    name: agg.name.clone(),
-                    data_type: agg.data_type.clone(),
-                });
+                let value = next_partial_value(&mut values, PartialAggKind::Min)?;
+                merge_aggs.push(merge_payload_agg(
+                    value,
+                    column,
+                    agg.name.clone(),
+                    agg.data_type.clone(),
+                )?);
                 column += 1;
             }
             AggFunc::Max => {
-                merge_aggs.push(AggExpr {
-                    func: AggFunc::Max,
-                    arg: Some(Expr::column(
-                        column,
-                        PARTIAL_MAX_COLUMN,
-                        agg.data_type.clone(),
-                    )),
-                    distinct: false,
-                    name: agg.name.clone(),
-                    data_type: agg.data_type.clone(),
-                });
+                let value = next_partial_value(&mut values, PartialAggKind::Max)?;
+                merge_aggs.push(merge_payload_agg(
+                    value,
+                    column,
+                    agg.name.clone(),
+                    agg.data_type.clone(),
+                )?);
                 column += 1;
             }
             AggFunc::Avg => {
-                merge_aggs.push(AggExpr {
-                    func: AggFunc::Sum,
-                    arg: Some(Expr::column(
-                        column,
-                        PARTIAL_AVG_SUM_COLUMN,
-                        avg_sum_type(agg),
-                    )),
-                    distinct: false,
-                    name: format!("{PARTIAL_AVG_SUM_COLUMN}_merged"),
-                    data_type: avg_sum_type(agg),
-                });
-                merge_aggs.push(AggExpr {
-                    func: AggFunc::Sum,
-                    arg: Some(Expr::column(
-                        column + 1,
-                        PARTIAL_AVG_COUNT_COLUMN,
-                        DataType::Int64,
-                    )),
-                    distinct: false,
-                    name: format!("{PARTIAL_AVG_COUNT_COLUMN}_merged"),
-                    data_type: DataType::Int64,
-                });
+                let sum = next_partial_value(&mut values, PartialAggKind::AvgSum)?;
+                let count = next_partial_value(&mut values, PartialAggKind::AvgCount)?;
+                merge_aggs.push(merge_payload_agg(
+                    sum,
+                    column,
+                    format!("{}payload", sum.field.name),
+                    avg_sum_type(agg),
+                )?);
+                merge_aggs.push(merge_payload_agg(
+                    count,
+                    column + 1,
+                    format!("{}payload", count.field.name),
+                    DataType::Int64,
+                )?);
                 needs_avg_projection = true;
                 column += 2;
             }
         }
     }
-    let mut schema_fields = spec
-        .keys
-        .iter()
-        .enumerate()
-        .map(|(index, key)| {
-            arrow::datatypes::Field::new(format!("pylon_key_{index}"), key.data_type(), true)
-        })
-        .collect::<Vec<_>>();
+    let mut schema_fields = envelope
+        .key_fields()
+        .map_err(|error| ExecError::Operator(format!("Aggregate: {error}")))?;
     for agg in &merge_aggs {
         schema_fields.push(arrow::datatypes::Field::new(
             agg.name.clone(),
@@ -2237,12 +2133,22 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
                     let sum_type = avg_sum_type(agg);
                     let sum_expr = Expr::column(
                         sum_column,
-                        format!("{PARTIAL_AVG_SUM_COLUMN}_merged").as_str(),
+                        format!(
+                            "{}payload",
+                            envelope.values[merge_column - spec.keys.len()].field.name
+                        )
+                        .as_str(),
                         sum_type.clone(),
                     );
                     let count_expr = Expr::column(
                         count_column,
-                        format!("{PARTIAL_AVG_COUNT_COLUMN}_merged").as_str(),
+                        format!(
+                            "{}payload",
+                            envelope.values[merge_column + 1 - spec.keys.len()]
+                                .field
+                                .name
+                        )
+                        .as_str(),
                         DataType::Int64,
                     );
                     let sum_as_f64 = match sum_type {
@@ -2322,12 +2228,12 @@ fn merge_aggregate_spec(spec: &pylon_plan::AggregateSpec) -> MergeAggregate {
     } else {
         None
     };
-    MergeAggregate {
+    Ok(MergeAggregate {
         spec: pylon_plan::AggregateSpec {
             keys,
             aggs: merge_aggs,
             schema: merge_schema,
         },
         post_projection,
-    }
+    })
 }
