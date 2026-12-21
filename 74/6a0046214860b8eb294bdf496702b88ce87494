@@ -1,0 +1,22 @@
+scripts/check_ci.sh
+  s_0a699de6dd9b1a::t_3973fd2085c15a 39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "746a0046214860b8eb294bdf496702b88ce87494",
+  "prompts": {},
+  "sessions": {
+    "s_0a699de6dd9b1a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2790a-6183-7271-af57-125d279fa226",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3973fd2085c15a": 18
+  }
+}
