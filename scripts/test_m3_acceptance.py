@@ -10,10 +10,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from m3_acceptance import first_mismatch, parse_query_numbers, write_failure_artifacts
+from m3_acceptance import first_mismatch, parse_query_numbers, run_acceptance, write_failure_artifacts
 
 
 class QuerySelectionTests(unittest.TestCase):
@@ -65,6 +67,52 @@ class FailureArtifactTests(unittest.TestCase):
             self.assertIn("First failing topology: local", (failure_dir / "summary.md").read_text(encoding="utf-8"))
             self.assertEqual((failure_dir / "pylon-local.tsv").read_text(encoding="utf-8"), "A\t1\n")
             self.assertEqual((failure_dir / "duckdb.tsv").read_text(encoding="utf-8"), "A\t1\n")
+
+
+class AcceptanceRunTests(unittest.TestCase):
+    def test_failing_query_writes_all_triage_artifacts(self) -> None:
+        local = subprocess.CompletedProcess([], 0, "col\nA|1\n", "")
+        distributed = subprocess.CompletedProcess([], 0, "col\nA|2\n", "")
+        connection = SimpleNamespace(
+            execute=lambda sql: SimpleNamespace(fetchall=lambda: [("A", "1")]),
+            close=lambda: None,
+        )
+
+        def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return distributed if "--remote" in command else local
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_dir = pathlib.Path(directory)
+            (log_dir / "worker-0.log").write_text("worker output\n", encoding="utf-8")
+            benchmark_path = log_dir / "benchmark.tsv"
+            with (
+                patch("m3_acceptance.subprocess.run", side_effect=fake_run),
+                patch("m3_acceptance.duckdb.connect", return_value=connection),
+            ):
+                passed = run_acceptance(log_dir, log_dir, 1, [1], benchmark_path)
+
+            self.assertFalse(passed)
+            failure_dir = log_dir / "failures" / "Q1"
+            self.assertEqual(
+                {path.name for path in failure_dir.iterdir()},
+                {
+                    "comparison.json",
+                    "duckdb.tsv",
+                    "pylon-distributed.stderr",
+                    "pylon-distributed.stdout",
+                    "pylon-distributed.tsv",
+                    "pylon-local.stderr",
+                    "pylon-local.stdout",
+                    "pylon-local.tsv",
+                    "query.sql",
+                    "summary.md",
+                },
+            )
+            comparison = json.loads((failure_dir / "comparison.json").read_text(encoding="utf-8"))
+            self.assertEqual(comparison["first_failing_topology"], "local")
+            self.assertEqual(comparison["worker_output"], ["worker-0.log"])
+            self.assertIn("First failing topology: local", (failure_dir / "summary.md").read_text(encoding="utf-8"))
+            self.assertEqual(benchmark_path.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":
