@@ -1,0 +1,54 @@
+.github/workflows/m3-acceptance.yml
+  s_f6496dd23ba4e0::t_52582ad551960b 55-63,68,70,76-95,97-102,107-108,113-114,118-119
+  s_f6496dd23ba4e0::t_42ae55ab8914e4 103-106,109-112
+scripts/run_m3_acceptance.sh
+  s_f6496dd23ba4e0::t_540fe52cbe628a 13-14,53,58,66,69,81-88,90,104-106
+README.md
+  s_f6496dd23ba4e0::t_f3dc572dffd055 249-251,269-274
+scripts/test_m3_acceptance.py
+  s_f6496dd23ba4e0::t_ceaafe6f0b63bd 163-164
+  s_f6496dd23ba4e0::t_3d979d3dcb910f 27
+  s_f6496dd23ba4e0::t_2c803c870fa9e7 24
+  s_f6496dd23ba4e0::t_1513c987f4e274 148
+  s_f6496dd23ba4e0::t_fe9b246625fde8 153-162,165-174
+  s_f6496dd23ba4e0::t_b361a7ee3723ee 129-147,149-152
+  s_f6496dd23ba4e0::t_111d8e047bbe2e 175-176
+scripts/m3_acceptance.py
+  s_f6496dd23ba4e0::t_43818c85112d21 11,23-28,33,158,184,257-294
+  s_f6496dd23ba4e0::t_e40fe6529f3475 335,363,376-381,383,389-390,392,452-453
+  s_f6496dd23ba4e0::t_271bc96b881114 345,421,431-436
+  s_f6496dd23ba4e0::t_1fbb5cba7ea276 295-297,437
+scripts/check_ci.sh
+  s_f6496dd23ba4e0::t_b361a7ee3723ee 70-71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "c1b5a56d245cacf85d75d2ef166cd75547fe8bb2",
+  "prompts": {},
+  "sessions": {
+    "s_f6496dd23ba4e0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2977d-40bf-7883-a8b8-377c1b76b570",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1513c987f4e274": 18,
+    "t_271bc96b881114": 18,
+    "t_2c803c870fa9e7": 18,
+    "t_3d979d3dcb910f": 18,
+    "t_42ae55ab8914e4": 18,
+    "t_43818c85112d21": 18,
+    "t_52582ad551960b": 18,
+    "t_540fe52cbe628a": 18,
+    "t_b361a7ee3723ee": 18,
+    "t_ceaafe6f0b63bd": 18,
+    "t_e40fe6529f3475": 18,
+    "t_f3dc572dffd055": 18,
+    "t_fe9b246625fde8": 18
+  }
+}
