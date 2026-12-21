@@ -16,6 +16,8 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(__file__))
 
 from m3_acceptance import (
+    QueryComparison,
+    TopologyResult,
     first_mismatch,
     parse_query_numbers,
     run_acceptance,
@@ -52,15 +54,16 @@ class FailureArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             log_dir = pathlib.Path(directory)
             (log_dir / "worker-0.log").write_text("worker output\n", encoding="utf-8")
+            comparison = QueryComparison.build(
+                TopologyResult(local, [["A", "1"]]),
+                TopologyResult(distributed, [["A", "2"]]),
+                [["A", "1"]],
+            )
             failure_dir = write_failure_artifacts(
                 log_dir,
                 1,
                 "SELECT 1",
-                local,
-                distributed,
-                [["A", "1"]],
-                [["A", "2"]],
-                [["A", "1"]],
+                comparison,
             )
 
             comparison = json.loads((failure_dir / "comparison.json").read_text(encoding="utf-8"))

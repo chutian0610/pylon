@@ -11,6 +11,7 @@ import pathlib
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from decimal import Decimal
 
 import duckdb
@@ -85,6 +86,72 @@ def first_mismatch(
     return None
 
 
+@dataclass(frozen=True)
+class TopologyResult:
+    process: subprocess.CompletedProcess[str]
+    rows: list[list[str]]
+
+    @classmethod
+    def from_process(cls, process: subprocess.CompletedProcess[str]) -> TopologyResult:
+        return cls(process, sorted(normalize_engine_rows(parse_pylon_rows(process.stdout))))
+
+
+@dataclass(frozen=True)
+class QueryComparison:
+    local: TopologyResult
+    distributed: TopologyResult
+    oracle_rows: list[list[str]]
+    local_mismatch: dict[str, str | int] | None
+    distributed_mismatch: dict[str, str | int] | None
+    topology_mismatch: dict[str, str | int] | None
+
+    @classmethod
+    def build(
+        cls,
+        local: TopologyResult,
+        distributed: TopologyResult,
+        oracle_rows: list[list[str]],
+    ) -> QueryComparison:
+        return cls(
+            local,
+            distributed,
+            oracle_rows,
+            first_mismatch(local.rows, oracle_rows, numeric_tolerance=True),
+            first_mismatch(distributed.rows, oracle_rows, numeric_tolerance=True),
+            first_mismatch(local.rows, distributed.rows, numeric_tolerance=False),
+        )
+
+    @property
+    def failed(self) -> bool:
+        return (
+            self.local.process.returncode != 0
+            or self.distributed.process.returncode != 0
+            or self.local_mismatch is not None
+            or self.distributed_mismatch is not None
+            or self.topology_mismatch is not None
+        )
+
+    @property
+    def first_failing_topology(self) -> str:
+        local_failed = (
+            self.local.process.returncode != 0 or self.local_mismatch is not None or self.topology_mismatch is not None
+        )
+        distributed_failed = (
+            self.distributed.process.returncode != 0
+            or self.distributed_mismatch is not None
+            or self.topology_mismatch is not None
+        )
+        if local_failed:
+            return "local"
+        if distributed_failed:
+            return "distributed"
+        return "none"
+
+    @property
+    def first_mismatch(self) -> dict[str, str | int] | None:
+        return self.local_mismatch or self.distributed_mismatch or self.topology_mismatch
+
+
 def write_rows(path: pathlib.Path, rows: list[list[str]]) -> None:
     with path.open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file, delimiter="\t", lineterminator="\n")
@@ -102,64 +169,48 @@ def write_failure_artifacts(
     log_dir: pathlib.Path,
     number: int,
     sql: str,
-    local: subprocess.CompletedProcess[str],
-    distributed: subprocess.CompletedProcess[str],
-    local_rows: list[list[str]],
-    distributed_rows: list[list[str]],
-    oracle_rows: list[list[str]],
+    comparison: QueryComparison,
 ) -> pathlib.Path:
     failure_dir = log_dir / "failures" / f"Q{number}"
     failure_dir.mkdir(parents=True, exist_ok=True)
-    local_mismatch = first_mismatch(local_rows, oracle_rows, numeric_tolerance=True)
-    distributed_mismatch = first_mismatch(distributed_rows, oracle_rows, numeric_tolerance=True)
-    topology_mismatch = first_mismatch(local_rows, distributed_rows, numeric_tolerance=False)
-    local_failed = local.returncode != 0 or local_mismatch is not None or topology_mismatch is not None
-    distributed_failed = (
-        distributed.returncode != 0 or distributed_mismatch is not None or topology_mismatch is not None
-    )
-    if local_failed:
-        first_failing_topology = "local"
-    elif distributed_failed:
-        first_failing_topology = "distributed"
-    else:
-        first_failing_topology = "none"
-    first_mismatch_detail = local_mismatch or distributed_mismatch or topology_mismatch
+    first_failing_topology = comparison.first_failing_topology
+    first_mismatch_detail = comparison.first_mismatch
 
-    write_rows(failure_dir / "pylon-local.tsv", local_rows)
-    write_rows(failure_dir / "pylon-distributed.tsv", distributed_rows)
-    write_rows(failure_dir / "duckdb.tsv", oracle_rows)
-    (failure_dir / "pylon-local.stdout").write_text(local.stdout, encoding="utf-8")
-    (failure_dir / "pylon-local.stderr").write_text(local.stderr, encoding="utf-8")
-    (failure_dir / "pylon-distributed.stdout").write_text(distributed.stdout, encoding="utf-8")
-    (failure_dir / "pylon-distributed.stderr").write_text(distributed.stderr, encoding="utf-8")
+    write_rows(failure_dir / "pylon-local.tsv", comparison.local.rows)
+    write_rows(failure_dir / "pylon-distributed.tsv", comparison.distributed.rows)
+    write_rows(failure_dir / "duckdb.tsv", comparison.oracle_rows)
+    (failure_dir / "pylon-local.stdout").write_text(comparison.local.process.stdout, encoding="utf-8")
+    (failure_dir / "pylon-local.stderr").write_text(comparison.local.process.stderr, encoding="utf-8")
+    (failure_dir / "pylon-distributed.stdout").write_text(comparison.distributed.process.stdout, encoding="utf-8")
+    (failure_dir / "pylon-distributed.stderr").write_text(comparison.distributed.process.stderr, encoding="utf-8")
     (failure_dir / "query.sql").write_text(sql, encoding="utf-8")
 
     worker_output = sorted(str(path.relative_to(log_dir)) for path in log_dir.glob("worker-*.log"))
-    comparison = {
+    comparison_json = {
         "first_failing_topology": first_failing_topology,
         "first_mismatch": first_mismatch_detail,
         "local": {
-            "exit_code": local.returncode,
-            "matches_duckdb": local_mismatch is None,
-            "matches_distributed": topology_mismatch is None,
-            "rows": len(local_rows),
+            "exit_code": comparison.local.process.returncode,
+            "matches_duckdb": comparison.local_mismatch is None,
+            "matches_distributed": comparison.topology_mismatch is None,
+            "rows": len(comparison.local.rows),
         },
         "distributed": {
-            "exit_code": distributed.returncode,
-            "matches_duckdb": distributed_mismatch is None,
-            "matches_local": topology_mismatch is None,
-            "rows": len(distributed_rows),
+            "exit_code": comparison.distributed.process.returncode,
+            "matches_duckdb": comparison.distributed_mismatch is None,
+            "matches_local": comparison.topology_mismatch is None,
+            "rows": len(comparison.distributed.rows),
         },
-        "duckdb": {"rows": len(oracle_rows)},
+        "duckdb": {"rows": len(comparison.oracle_rows)},
         "comparisons": {
-            "local_vs_duckdb": local_mismatch,
-            "distributed_vs_duckdb": distributed_mismatch,
-            "local_vs_distributed": topology_mismatch,
+            "local_vs_duckdb": comparison.local_mismatch,
+            "distributed_vs_duckdb": comparison.distributed_mismatch,
+            "local_vs_distributed": comparison.topology_mismatch,
         },
         "worker_output": worker_output,
     }
     (failure_dir / "comparison.json").write_text(
-        json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(comparison_json, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
@@ -172,14 +223,14 @@ def write_failure_artifacts(
         "",
         "| Comparison | Result |",
         "|---|---:|",
-        f"| local exit code | {local.returncode} |",
-        f"| distributed exit code | {distributed.returncode} |",
-        f"| local vs DuckDB | {'PASS' if local_mismatch is None else 'FAIL'} |",
-        f"| distributed vs DuckDB | {'PASS' if distributed_mismatch is None else 'FAIL'} |",
-        f"| local vs distributed | {'PASS' if topology_mismatch is None else 'FAIL'} |",
-        f"| DuckDB rows | {len(oracle_rows)} |",
-        f"| local rows | {len(local_rows)} |",
-        f"| distributed rows | {len(distributed_rows)} |",
+        f"| local exit code | {comparison.local.process.returncode} |",
+        f"| distributed exit code | {comparison.distributed.process.returncode} |",
+        f"| local vs DuckDB | {'PASS' if comparison.local_mismatch is None else 'FAIL'} |",
+        f"| distributed vs DuckDB | {'PASS' if comparison.distributed_mismatch is None else 'FAIL'} |",
+        f"| local vs distributed | {'PASS' if comparison.topology_mismatch is None else 'FAIL'} |",
+        f"| DuckDB rows | {len(comparison.oracle_rows)} |",
+        f"| local rows | {len(comparison.local.rows)} |",
+        f"| distributed rows | {len(comparison.distributed.rows)} |",
         "",
         "## Artifacts",
         "",
@@ -222,44 +273,25 @@ def run_acceptance(
 
     for number in queries:
         sql = QUERIES[number].sql
-        local = run_pylon(sql)
-        distributed = run_pylon("--remote", sql)
-        local_rows = sorted(normalize_engine_rows(parse_pylon_rows(local.stdout)))
-        distributed_rows = sorted(normalize_engine_rows(parse_pylon_rows(distributed.stdout)))
         oracle_rows = sorted(normalized_rows(connection.execute(sql).fetchall()))
-        local_mismatch = first_mismatch(local_rows, oracle_rows, numeric_tolerance=True)
-        distributed_mismatch = first_mismatch(distributed_rows, oracle_rows, numeric_tolerance=True)
-        topology_mismatch = first_mismatch(local_rows, distributed_rows, numeric_tolerance=False)
-        if (
-            local.returncode != 0
-            or distributed.returncode != 0
-            or local_mismatch is not None
-            or distributed_mismatch is not None
-            or topology_mismatch is not None
-        ):
+        comparison = QueryComparison.build(
+            TopologyResult.from_process(run_pylon(sql)),
+            TopologyResult.from_process(run_pylon("--remote", sql)),
+            oracle_rows,
+        )
+        if comparison.failed:
             failed.append(number)
-            write_failure_artifacts(
-                log_dir,
-                number,
-                sql,
-                local,
-                distributed,
-                local_rows,
-                distributed_rows,
-                oracle_rows,
-            )
+            write_failure_artifacts(log_dir, number, sql, comparison)
             print(f"Q{number}: FAIL")
-            print(
-                f"  first failing topology: {'local' if local.returncode != 0 or local_mismatch or topology_mismatch else 'distributed'}"
-            )
-            print(f"  first mismatch: {_mismatch_detail(local_mismatch or distributed_mismatch or topology_mismatch)}")
+            print(f"  first failing topology: {comparison.first_failing_topology}")
+            print(f"  first mismatch: {_mismatch_detail(comparison.first_mismatch)}")
             print(f"  artifacts: {log_dir / 'failures' / f'Q{number}'}")
-            print(f"  local exit: {local.returncode}")
-            if local.stderr:
-                print(f"  local error: {local.stderr.strip()}")
-            print(f"  distributed exit: {distributed.returncode}")
-            if distributed.stderr:
-                print(f"  distributed error: {distributed.stderr.strip()}")
+            print(f"  local exit: {comparison.local.process.returncode}")
+            if comparison.local.process.stderr:
+                print(f"  local error: {comparison.local.process.stderr.strip()}")
+            print(f"  distributed exit: {comparison.distributed.process.returncode}")
+            if comparison.distributed.process.stderr:
+                print(f"  distributed error: {comparison.distributed.process.stderr.strip()}")
         else:
             print(f"Q{number}: PASS")
             if queries == list(range(1, 23)):
