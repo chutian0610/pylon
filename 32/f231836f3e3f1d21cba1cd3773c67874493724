@@ -1,0 +1,29 @@
+.github/workflows/m3-acceptance.yml
+  s_f6496dd23ba4e0::t_6d92f1294b6663 52-92
+scripts/test_m3_acceptance.py
+  s_f6496dd23ba4e0::t_f2ebc66d096e3b 72-114,116-117
+  s_f6496dd23ba4e0::t_3c364a08e8ddf2 115
+  s_f6496dd23ba4e0::t_3fb5f5ef5bb0e9 13-14,18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "32f231836f3e3f1d21cba1cd3773c67874493724",
+  "prompts": {},
+  "sessions": {
+    "s_f6496dd23ba4e0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2977d-40bf-7883-a8b8-377c1b76b570",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3c364a08e8ddf2": 9,
+    "t_3fb5f5ef5bb0e9": 9,
+    "t_6d92f1294b6663": 9,
+    "t_f2ebc66d096e3b": 9
+  }
+}
