@@ -245,3 +245,10 @@ PYLON_M3_PORT_START=51000 PYLON_M3_KEEP_DATA=1 \
 默认规模为 `1`，可用 `PYLON_TPCH_SCALE_FACTOR` 覆盖。结果中的数值行
 先做 decimal/浮点归一化，再按 SQL 语义比较行集合；因此 `ORDER BY` 键相同
 时的稳定顺序差异不会误报。
+
+### M3 定时验收（Issue #54）
+
+`M3 acceptance` workflow 在每日 UTC 03:00 运行 SF0.01、2 worker 验收，
+并在 `workflow_dispatch` 上显式选择 SF0.01 或 SF1。PR 添加 `ci-m3`
+标签后，后续推送会运行小规模验收。workflow 会上传 acceptance 输出、
+基线报告和 worker 日志；验收失败会通过 gate step 让 schedule 运行保持可见。

@@ -6,6 +6,7 @@ WORKERS="${PYLON_M3_WORKERS:-2}"
 RUNS="${PYLON_BENCHMARK_RUNS:-1}"
 OUTPUT=""
 KEEP_DATA="${PYLON_M3_KEEP_DATA:-0}"
+ARTIFACT_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,8 +22,12 @@ while [[ $# -gt 0 ]]; do
       OUTPUT="$2"
       shift 2
       ;;
+    --artifact-dir)
+      ARTIFACT_DIR="$2"
+      shift 2
+      ;;
     *)
-      echo "usage: $0 [--workers N] [--runs N] [--output FILE]" >&2
+      echo "usage: $0 [--workers N] [--runs N] [--output FILE] [--artifact-dir DIR]" >&2
       exit 2
       ;;
   esac
@@ -35,6 +40,9 @@ fi
 if [[ "$RUNS" -lt 1 ]]; then
   echo "runs must be at least 1" >&2
   exit 2
+fi
+if [[ -n "$ARTIFACT_DIR" ]]; then
+  mkdir -p "$ARTIFACT_DIR"
 fi
 
 ./scripts/cargo.sh build -p pylon -p pylon-worker
@@ -66,7 +74,12 @@ PORT_START="${PYLON_M3_PORT_START:-$((RANDOM % 20000 + 20000))}"
 WORKER_ENDPOINTS=()
 for index in $(seq 0 "$((WORKERS - 1))"); do
   endpoint="127.0.0.1:$((PORT_START + index))"
-  ./target/debug/pylon-worker --bind "$endpoint" --data-dir "$DATA_DIR" &
+  (
+    if [[ -n "$ARTIFACT_DIR" ]]; then
+      exec > "$ARTIFACT_DIR/worker-$index.log" 2>&1
+    fi
+    exec ./target/debug/pylon-worker --bind "$endpoint" --data-dir "$DATA_DIR"
+  ) &
   PIDS+=("$!")
   WORKER_ENDPOINTS+=("$endpoint")
 done

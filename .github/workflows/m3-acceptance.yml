@@ -1,0 +1,66 @@
+name: M3 acceptance
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      scale-factor:
+        description: TPC-H scale factor
+        required: true
+        default: "0.01"
+        type: choice
+        options:
+          - "0.01"
+          - "1"
+  pull_request:
+    types:
+      - labeled
+      - synchronize
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-m3')
+    env:
+      PYLON_TPCH_SCALE_FACTOR: ${{ github.event_name == 'workflow_dispatch' && inputs.scale-factor || '0.01' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: m3-acceptance
+      - uses: astral-sh/setup-uv@v6
+      - name: Provision Python dependencies
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python \
+            -r scripts/python-dependencies.txt
+      - name: Prepare acceptance artifacts
+        run: mkdir -p m3-artifacts
+      - name: Run M3 distributed acceptance
+        id: acceptance
+        continue-on-error: true
+        shell: bash -o pipefail {0}
+        run: |
+          bash scripts/run_m3_acceptance.sh --workers 2 \
+            --artifact-dir m3-artifacts \
+            --output m3-artifacts/report.md \
+            2>&1 | tee m3-artifacts/acceptance.log
+      - name: Upload acceptance artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3-acceptance-${{ github.run_id }}
+          path: m3-artifacts
+          if-no-files-found: error
+          retention-days: 30
+      - name: Report acceptance result
+        if: always()
+        run: |
+          if [[ "${{ steps.acceptance.outcome }}" == "success" ]]; then
+            echo "M3 distributed acceptance passed (SF ${PYLON_TPCH_SCALE_FACTOR})." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "M3 distributed acceptance failed (SF ${PYLON_TPCH_SCALE_FACTOR}). See the uploaded acceptance artifacts." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
