@@ -37,3 +37,36 @@ fi
 
 "$BIN_DIR/actionlint" -color
 "$BIN_DIR/shellcheck" -x --exclude=SC1091 scripts/*.sh
+
+assert_query_selection() {
+  local expected="$1"
+  shift
+  local actual
+  actual="$(bash scripts/run_m3_acceptance.sh --print-query-selection "$@")"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "unexpected M3 query selection" >&2
+    printf 'expected:\n%s\n' "$expected" >&2
+    printf 'actual:\n%s\n' "$actual" >&2
+    exit 1
+  fi
+}
+
+assert_query_failure() {
+  local expected="$1"
+  shift
+  local actual=""
+  local exit_code=0
+  actual="$(bash scripts/run_m3_acceptance.sh --print-query-selection "$@" 2>&1)" || exit_code=$?
+  if [[ "$exit_code" -ne 2 || "$actual" != *"$expected"* ]]; then
+    echo "M3 query parser did not fail as expected (exit: $exit_code)" >&2
+    printf '%s\n' "$actual" >&2
+    exit 1
+  fi
+}
+
+assert_query_selection "$(seq 1 22)"
+assert_query_selection $'1\n6' --query 1,6
+assert_query_selection $'1\n6\n7\n8' --query 1,6 --query 7 8
+assert_query_failure "--query contains an empty query number" --query 1,,2
+assert_query_failure "query number must be between 1 and 22: 23" --query 23
+assert_query_failure "--output is only supported by full Q1-Q22 runs" --query 1 --output out.md

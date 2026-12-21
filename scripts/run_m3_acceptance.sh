@@ -11,6 +11,7 @@ LOG_DIR_ARG=""
 DATA_DIR_ARG=""
 QUERY_NUMBERS=()
 benchmark_file=""
+PRINT_QUERY_SELECTION=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -38,6 +39,10 @@ while [[ $# -gt 0 ]]; do
       DATA_DIR_ARG="$2"
       shift 2
       ;;
+    --print-query-selection)
+      PRINT_QUERY_SELECTION=1
+      shift
+      ;;
     --query)
       if [[ $# -lt 2 ]]; then
         echo "--query requires at least one query number" >&2
@@ -64,21 +69,24 @@ while [[ $# -gt 0 ]]; do
       fi
       ;;
     *)
-      echo "usage: $0 [--workers N] [--runs N] [--output FILE] [--artifact-dir DIR] [--log-dir DIR] [--data-dir DIR] [--query N [N ...]]" >&2
+      echo "usage: $0 [--workers N] [--runs N] [--output FILE] [--artifact-dir DIR] [--log-dir DIR] [--data-dir DIR] [--query N [N ...]] [--print-query-selection]" >&2
       exit 2
       ;;
   esac
 done
 
-for number in "${QUERY_NUMBERS[@]:-}"; do
-  if [[ -z "$number" ]]; then
-    continue
-  fi
-  if [[ "$number" -lt 1 || "$number" -gt 22 ]]; then
-    echo "query number must be between 1 and 22: $number" >&2
-    exit 2
-  fi
-done
+if [[ "${#QUERY_NUMBERS[@]}" -gt 0 ]]; then
+  for number in "${QUERY_NUMBERS[@]}"; do
+    if [[ -z "$number" ]]; then
+      echo "--query contains an empty query number" >&2
+      exit 2
+    fi
+    if [[ "$number" -lt 1 || "$number" -gt 22 ]]; then
+      echo "query number must be between 1 and 22: $number" >&2
+      exit 2
+    fi
+  done
+fi
 if [[ "${#QUERY_NUMBERS[@]}" -gt 0 && -n "$OUTPUT" ]]; then
   echo "--output is only supported by full Q1-Q22 runs" >&2
   exit 2
@@ -91,6 +99,13 @@ fi
 if [[ "$RUNS" -lt 1 ]]; then
   echo "runs must be at least 1" >&2
   exit 2
+fi
+if [[ "$PRINT_QUERY_SELECTION" == 1 ]]; then
+  if [[ "${#QUERY_NUMBERS[@]}" -eq 0 ]]; then
+    mapfile -t QUERY_NUMBERS < <(seq 1 22)
+  fi
+  printf '%s\n' "${QUERY_NUMBERS[@]}"
+  exit 0
 fi
 has_tpch_data() {
   local table
