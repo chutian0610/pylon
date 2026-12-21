@@ -3,16 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RUFF_VERSION="0.14.6"
-DUCKDB_VERSION="2.0.1"
-PYARROW_VERSION="26.0.1"
-PYICEBERG_VERSION="0.10.0"
+PYTHON_DEPENDENCIES_FILE="scripts/python-dependencies.txt"
 UV_PYTHON_ARGS=(
   uv
   run
   --no-project
-  --with "duckdb==${DUCKDB_VERSION}"
-  --with "pyarrow==${PYARROW_VERSION}"
-  --with "pyiceberg==${PYICEBERG_VERSION}"
+  --with-requirements "${PYTHON_DEPENDENCIES_FILE}"
   python
 )
 
