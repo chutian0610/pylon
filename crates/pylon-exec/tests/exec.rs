@@ -10,6 +10,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
 use parquet::arrow::ArrowWriter;
 use pylon_exec::{ExecError, PipelineDriver};
+use pylon_expr::Expr;
 use pylon_plan::{Operator, Pipeline, plan};
 use pylon_table::ParquetDirFormat;
 use pylon_table::testing::{FixtureSpec, expected_rows, fixture_row, write_fixture_table};
@@ -105,6 +106,35 @@ fn write_language_table(root: &std::path::Path) -> Result<(), Box<dyn std::error
 fn language_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
     let dir = tempfile::tempdir().unwrap();
     write_language_table(dir.path()).unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    (dir, format)
+}
+
+fn decimal_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("account", DataType::Int64, false),
+        Field::new("amount", DataType::Decimal128(12, 2), false),
+    ]));
+    let accounts = [1, 1, 2];
+    let amounts = [100, 250, 400];
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(accounts.to_vec())),
+            Arc::new(
+                Decimal128Array::from(amounts.to_vec())
+                    .with_precision_and_scale(12, 2)
+                    .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("payments")).unwrap();
+    let file = File::create(dir.path().join("payments").join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
     let format = ParquetDirFormat::new(dir.path());
     (dir, format)
 }
@@ -724,6 +754,98 @@ fn nested_aggregates_execute_after_outer_join() {
     assert_eq!(names(&result), ["c_count", "custdist"]);
     assert_eq!(i64s(&result, 0), [1, 2, 0]);
     assert_eq!(i64s(&result, 1), [2, 1, 1]);
+}
+
+#[test]
+fn nested_aggregates_handle_empty_and_many_batches() {
+    let (dir, format) = language_fixture();
+    let result = run(
+        "SELECT COUNT(*) FROM ( \
+           SELECT id, SUM(amount) AS total FROM language_values WHERE id > 99 \
+           GROUP BY id) totals",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["count(*)"]);
+    assert_eq!(i64s(&result, 0), [0]);
+
+    let driver = PipelineDriver {
+        morsel_rows: 1,
+        queue_depth: 1,
+        ..PipelineDriver::default()
+    };
+    let result = run(
+        "SELECT total, COUNT(*) AS accounts FROM ( \
+           SELECT id, SUM(amount) AS total FROM language_values GROUP BY id) totals \
+         GROUP BY total ORDER BY total",
+        &format,
+        &driver,
+    );
+    assert_eq!(names(&result), ["total", "accounts"]);
+    assert_eq!(i64s(&result, 0), [1, 2, 3]);
+    assert_eq!(i64s(&result, 1), [1, 2, 1]);
+    drop(dir);
+}
+
+#[test]
+fn nested_decimal_aggregates_preserve_types_and_values() {
+    let (_dir, format) = decimal_fixture();
+    let result = run(
+        "SELECT SUM(total) AS all_total, COUNT(*) AS accounts FROM ( \
+           SELECT account, SUM(amount) AS total FROM payments GROUP BY account) totals",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["all_total", "accounts"]);
+    assert_eq!(
+        result.schema_ref().field(0).data_type(),
+        &DataType::Decimal128(38, 2)
+    );
+    let total = result
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(total.value(0), 750);
+    assert_eq!(i64s(&result, 1), [2]);
+}
+
+#[test]
+fn nested_aggregate_stage_error_propagates_without_hanging() {
+    let (_dir, format) = language_fixture();
+    let mut pipeline = plan(
+        "SELECT COUNT(*) FROM (SELECT id, SUM(amount) FROM language_values GROUP BY id) totals",
+        &format,
+    )
+    .unwrap();
+    let pre_aggregate = pipeline.pre_aggregate.as_mut().unwrap();
+    let Expr::Column { data_type, .. } = &mut pre_aggregate.keys[0] else {
+        panic!("nested aggregate key should be a column");
+    };
+    *data_type = DataType::Utf8;
+    let driver = PipelineDriver {
+        morsel_rows: 1,
+        queue_depth: 1,
+        ..PipelineDriver::default()
+    };
+    let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+    let task = std::thread::spawn(move || {
+        let error = driver.run(&pipeline).unwrap_err();
+        completed_tx.send(()).unwrap();
+        error
+    });
+    completed_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("aggregate cancellation must terminate");
+    let error = task.join().unwrap();
+    assert!(
+        matches!(
+            &error,
+            ExecError::Operator(message)
+                if message.contains("expected Utf8") && message.contains("got Int64")
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]

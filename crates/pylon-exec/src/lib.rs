@@ -108,14 +108,12 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn new(pipeline: &Pipeline, join: Option<Arc<HashJoinState>>) -> Self {
-        Self {
-            aggregate: pipeline
-                .aggregate
-                .as_ref()
-                .filter(|_| pipeline.pre_aggregate.is_none())
-                .map(|spec| Arc::new(HashAggregateState::new(spec))),
-            join,
-        }
+        let aggregate = pipeline
+            .pre_aggregate
+            .as_ref()
+            .or(pipeline.aggregate.as_ref())
+            .map(|spec| Arc::new(HashAggregateState::new(spec)));
+        Self { aggregate, join }
     }
 
     pub(crate) fn is_barrier(&self) -> bool {
@@ -1086,6 +1084,22 @@ impl HashAggregateState {
 }
 
 impl PipelineDriver {
+    fn sink_for_pipeline(pipeline: &Pipeline, state: &State, barrier: bool) -> Arc<Sink> {
+        if state.aggregate.is_some() || pipeline.pre_aggregate.is_some() {
+            Arc::new(Sink::new_discarding())
+        } else {
+            Arc::new(Sink::new(if barrier { None } else { pipeline.limit }))
+        }
+    }
+
+    fn compute_worker_count(&self, state: &State) -> usize {
+        if state.aggregate.is_some() {
+            1
+        } else {
+            self.compute_threads.max(1)
+        }
+    }
+
     #[allow(clippy::result_large_err)]
     fn collect_build_batches(
         &self,
@@ -1154,6 +1168,172 @@ impl PipelineDriver {
             .take()
         {
             return Err(err);
+        }
+        Ok(batches)
+    }
+
+    /// 有界 producer/consumer 边界：driver 只负责供给，聚合更新在计算线程认领执行。
+    #[allow(clippy::result_large_err)]
+    fn run_aggregate_updates(
+        &self,
+        batches: Vec<RecordBatch>,
+        state: Arc<HashAggregateState>,
+    ) -> Result<(), ExecError> {
+        let (input_tx, input_rx) = async_channel::bounded::<RecordBatch>(self.queue_depth.max(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let failure: Failure = Arc::default();
+        let worker_count = self.compute_threads.max(1).min(batches.len().max(1));
+        let mut workers = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let input_rx = input_rx.clone();
+            let state = state.clone();
+            let worker_stop = stop.clone();
+            let worker_failure = failure.clone();
+            let worker = move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let Ok(batch) = input_rx.recv_blocking() else {
+                        break;
+                    };
+                    if let Err(err) = state.update(&batch) {
+                        record_failure(&worker_failure, &worker_stop, err);
+                        return;
+                    }
+                }
+            };
+            match thread::Builder::new()
+                .name(format!("pylon-aggregate-materialize-{index}"))
+                .spawn(worker)
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    record_failure(
+                        &failure,
+                        &stop,
+                        ExecError::Internal(format!(
+                            "failed to spawn aggregate materialization thread: {err}"
+                        )),
+                    );
+                    break;
+                }
+            }
+        }
+        drop(input_rx);
+
+        for batch in batches {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if input_tx.send_blocking(batch).is_err() {
+                break;
+            }
+        }
+        drop(input_tx);
+        for worker in workers {
+            if worker.join().is_err() {
+                record_failure(
+                    &failure,
+                    &stop,
+                    ExecError::Internal("aggregate materialization thread panicked".into()),
+                );
+            }
+        }
+        if let Some(err) = failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 内层聚合已由前一 stage 并行更新；这里把中间结果送入外层聚合 stage。
+    #[allow(clippy::result_large_err)]
+    fn materialize_nested_aggregate(
+        &self,
+        pipeline: &Pipeline,
+        inner: HashAggregateState,
+    ) -> Result<Vec<RecordBatch>, ExecError> {
+        let inner = Arc::new(inner);
+        let mut intermediate = inner.finalize()?;
+        if let Some(predicate) = &pipeline.pre_aggregate_filter {
+            intermediate = intermediate
+                .into_iter()
+                .map(|batch| {
+                    #[allow(clippy::result_large_err)]
+                    pipeline::eval(
+                        &Operator::Filter {
+                            predicate: predicate.clone(),
+                        },
+                        &batch,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        if let Some((exprs, schema)) = &pipeline.pre_aggregate_projection {
+            intermediate = intermediate
+                .into_iter()
+                .map(|batch| {
+                    #[allow(clippy::result_large_err)]
+                    pipeline::eval(
+                        &Operator::Project {
+                            exprs: exprs.clone(),
+                            schema: schema.clone(),
+                        },
+                        &batch,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        let Some(spec) = &pipeline.aggregate else {
+            return Err(ExecError::Internal("outer aggregate missing".into()));
+        };
+        let outer = Arc::new(HashAggregateState::new(spec));
+        self.run_aggregate_updates(intermediate, outer.clone())?;
+        self.finish_aggregate_morsels(pipeline, outer.finalize()?)
+    }
+
+    /// Apply filters, projection, sort, and limit after an aggregate barrier.
+    #[allow(clippy::result_large_err)]
+    fn finish_aggregate_morsels(
+        &self,
+        pipeline: &Pipeline,
+        mut batches: Vec<RecordBatch>,
+    ) -> Result<Vec<RecordBatch>, ExecError> {
+        if let Some(predicate) = &pipeline.post_aggregate_filter {
+            batches = batches
+                .into_iter()
+                .map(|batch| {
+                    #[allow(clippy::result_large_err)]
+                    pipeline::eval(
+                        &Operator::Filter {
+                            predicate: predicate.clone(),
+                        },
+                        &batch,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
+            batches = batches
+                .into_iter()
+                .map(|batch| {
+                    #[allow(clippy::result_large_err)]
+                    pipeline::eval(
+                        &Operator::Project {
+                            exprs: exprs.clone(),
+                            schema: schema.clone(),
+                        },
+                        &batch,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        if let Some(sort) = &pipeline.sort {
+            batches = sort_morsels(batches, sort, pipeline.output_schema.clone())?;
+        }
+        if let Some(limit) = pipeline.limit {
+            batches = truncate_batches(batches, limit);
         }
         Ok(batches)
     }
@@ -1265,8 +1445,9 @@ impl PipelineDriver {
         let (output_tx, output_rx) = async_channel::bounded::<RecordBatch>(self.queue_depth.max(1));
         let stop = Arc::new(AtomicBool::new(false));
         let failure: Failure = Arc::default();
-        let mut workers = Vec::with_capacity(self.compute_threads.max(1));
-        for index in 0..self.compute_threads.max(1) {
+        let worker_count = self.compute_threads.max(1);
+        let mut workers = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
             let input_rx = input_rx.clone();
             let output_tx = output_tx.clone();
             let worker_stop = stop.clone();
@@ -1360,9 +1541,10 @@ impl PipelineDriver {
         let failure: Failure = Arc::default();
         let ops: Arc<[Operator]> = pipeline.ops.clone().into();
         let barrier = state.is_barrier() || pipeline.sort.is_some();
-        let sink = Arc::new(Sink::new(if barrier { None } else { pipeline.limit }));
-        let mut workers = Vec::with_capacity(self.compute_threads.max(1));
-        for index in 0..self.compute_threads.max(1) {
+        let sink = Self::sink_for_pipeline(pipeline, &state, barrier);
+        let worker_count = self.compute_worker_count(&state);
+        let mut workers = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
             let input_rx = input_rx.clone();
             let ops = ops.clone();
             let sink = sink.clone();
@@ -1413,114 +1595,16 @@ impl PipelineDriver {
         {
             return Err(err);
         }
-        let mut output = sink.take_morsels();
         if pipeline.pre_aggregate.is_some() {
-            if let Some(spec) = &pipeline.pre_aggregate {
-                let state = HashAggregateState::new(spec);
-                for batch in &output {
-                    state.update(batch)?;
-                }
-                output = state.finalize()?;
-            }
-            if let Some(predicate) = &pipeline.pre_aggregate_filter {
-                output = output
-                    .into_iter()
-                    .map(|batch| {
-                        pipeline::eval(
-                            &Operator::Filter {
-                                predicate: predicate.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some((exprs, schema)) = &pipeline.pre_aggregate_projection {
-                output = output
-                    .into_iter()
-                    .map(|batch| {
-                        pipeline::eval(
-                            &Operator::Project {
-                                exprs: exprs.clone(),
-                                schema: schema.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some(spec) = &pipeline.aggregate {
-                let state = HashAggregateState::new(spec);
-                for batch in &output {
-                    state.update(batch)?;
-                }
-                output = state.finalize()?;
-            }
-            if let Some(predicate) = &pipeline.post_aggregate_filter {
-                output = output
-                    .into_iter()
-                    .map(|batch| {
-                        pipeline::eval(
-                            &Operator::Filter {
-                                predicate: predicate.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
-                output = output
-                    .into_iter()
-                    .map(|batch| {
-                        pipeline::eval(
-                            &Operator::Project {
-                                exprs: exprs.clone(),
-                                schema: schema.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some(sort) = &pipeline.sort {
-                output = sort_morsels(output, sort, pipeline.output_schema.clone())?;
-            }
-            if let Some(limit) = pipeline.limit {
-                output = truncate_batches(output, limit);
-            }
-            return Ok(output);
+            let Some(inner) = state.take_aggregate() else {
+                return Err(ExecError::Internal("pre-aggregate state missing".into()));
+            };
+            return self.materialize_nested_aggregate(pipeline, inner);
         }
+        let mut output = sink.take_morsels();
         if let Some(aggregate) = state.take_aggregate() {
             output = aggregate.finalize()?;
-            if let Some(predicate) = &pipeline.post_aggregate_filter {
-                output = output
-                    .into_iter()
-                    .map(|batch| {
-                        #[allow(clippy::result_large_err)]
-                        pipeline::eval(
-                            &Operator::Filter {
-                                predicate: predicate.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
-                output = output
-                    .into_iter()
-                    .map(|batch| {
-                        pipeline::eval(
-                            &Operator::Project {
-                                exprs: exprs.clone(),
-                                schema: schema.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
+            return self.finish_aggregate_morsels(pipeline, output);
         }
         if let Some(sort) = &pipeline.sort {
             output = sort_morsels(output, sort, pipeline.output_schema.clone())?;
@@ -1596,9 +1680,10 @@ impl PipelineDriver {
             || pipeline.pre_aggregate.is_some()
             || state.join.is_some()
             || pipeline.sort.is_some();
-        let sink = Arc::new(Sink::new(if barrier { None } else { pipeline.limit }));
-        let mut workers = Vec::with_capacity(self.compute_threads.max(1));
-        for i in 0..self.compute_threads.max(1) {
+        let sink = Self::sink_for_pipeline(pipeline, &state, barrier);
+        let worker_count = self.compute_worker_count(&state);
+        let mut workers = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
             let worker = {
                 let rx = rx.clone();
                 let ops = ops.clone();
@@ -1655,93 +1740,17 @@ impl PipelineDriver {
         {
             return Err(err);
         }
-        let morsels = sink.take_morsels();
-        let morsels = if let Some(spec) = &pipeline.pre_aggregate {
-            let state = HashAggregateState::new(spec);
-            for batch in &morsels {
-                state.update(batch)?;
-            }
-            let mut batches = state.finalize()?;
-            if let Some(predicate) = &pipeline.pre_aggregate_filter {
-                batches = batches
-                    .into_iter()
-                    .map(|batch| {
-                        #[allow(clippy::result_large_err)]
-                        pipeline::eval(
-                            &Operator::Filter {
-                                predicate: predicate.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some((exprs, schema)) = &pipeline.pre_aggregate_projection {
-                batches = batches
-                    .into_iter()
-                    .map(|batch| {
-                        #[allow(clippy::result_large_err)]
-                        pipeline::eval(
-                            &Operator::Project {
-                                exprs: exprs.clone(),
-                                schema: schema.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            batches
-        } else {
-            morsels
-        };
-        let morsels = if let Some(spec) = &pipeline.aggregate {
-            let state = HashAggregateState::new(spec);
-            for batch in &morsels {
-                state.update(batch)?;
-            }
-            state.finalize()?
-        } else {
-            morsels
-        };
-        if let Some(aggregate) = state.take_aggregate() {
-            let mut batches = aggregate.finalize()?;
-            if let Some(predicate) = &pipeline.post_aggregate_filter {
-                batches = batches
-                    .into_iter()
-                    .map(|batch| {
-                        #[allow(clippy::result_large_err)]
-                        pipeline::eval(
-                            &Operator::Filter {
-                                predicate: predicate.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some((exprs, schema)) = &pipeline.post_aggregate_projection {
-                batches = batches
-                    .into_iter()
-                    .map(|batch| {
-                        #[allow(clippy::result_large_err)]
-                        pipeline::eval(
-                            &Operator::Project {
-                                exprs: exprs.clone(),
-                                schema: schema.clone(),
-                            },
-                            &batch,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            if let Some(sort) = &pipeline.sort {
-                batches = sort_morsels(batches, sort, pipeline.output_schema.clone())?;
-            }
-            if let Some(limit) = pipeline.limit {
-                batches = truncate_batches(batches, limit);
-            }
+        if pipeline.pre_aggregate.is_some() {
+            let Some(inner) = state.take_aggregate() else {
+                return Err(ExecError::Internal("pre-aggregate state missing".into()));
+            };
+            let batches = self.materialize_nested_aggregate(pipeline, inner)?;
             return Ok(batches);
+        }
+        let morsels = sink.take_morsels();
+        if let Some(aggregate) = state.take_aggregate() {
+            let batches = aggregate.finalize()?;
+            return self.finish_aggregate_morsels(pipeline, batches);
         }
         if let Some(sort) = &pipeline.sort {
             let mut batches = sort_morsels(morsels, sort, pipeline.output_schema.clone())?;

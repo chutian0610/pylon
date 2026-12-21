@@ -52,6 +52,7 @@ pub(crate) fn filter(
 /// Pipeline 终点：收集结果并执行 LIMIT。多个计算线程并发推入。
 pub(crate) struct Sink {
     limit: Option<u64>,
+    retain_morsels: bool,
     /// 已认领的行数（含为满足 LIMIT 而截掉的部分），单调递增。
     claimed: AtomicU64,
     morsels: Mutex<Vec<RecordBatch>>,
@@ -61,6 +62,17 @@ impl Sink {
     pub(crate) fn new(limit: Option<u64>) -> Self {
         Self {
             limit,
+            retain_morsels: true,
+            claimed: AtomicU64::new(0),
+            morsels: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 聚合 barrier 后的输入已由共享 aggregate state 消费，无需再次物化。
+    pub(crate) fn new_discarding() -> Self {
+        Self {
+            limit: None,
+            retain_morsels: false,
             claimed: AtomicU64::new(0),
             morsels: Mutex::new(Vec::new()),
         }
@@ -70,6 +82,9 @@ impl Sink {
     pub(crate) fn push(&self, morsel: RecordBatch) -> bool {
         let rows = morsel.num_rows() as u64;
         if rows == 0 {
+            return false;
+        }
+        if !self.retain_morsels {
             return false;
         }
         let Some(limit) = self.limit else {
@@ -143,6 +158,15 @@ mod tests {
     fn sink_ignores_empty_morsels() {
         let sink = Sink::new(Some(1));
         assert!(!sink.push(batch(&[])));
+        assert!(sink.take_morsels().is_empty());
+    }
+
+    #[test]
+    fn aggregate_barrier_sink_does_not_buffer_input() {
+        let sink = Sink::new_discarding();
+        for _ in 0..32 {
+            assert!(!sink.push(batch(&[1])));
+        }
         assert!(sink.take_morsels().is_empty());
     }
 }
