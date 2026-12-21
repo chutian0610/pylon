@@ -4,11 +4,12 @@
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use futures_util::StreamExt;
+use pylon_expr::serde::WireDataType;
 use pylon_plan::{
-    Operator, PartialAggKind, PartialAggregateEnvelope, PlanError, execute_metadata, plan,
-    plan_explain, plan_metadata, render,
+    Operator, PartialAggKind, PartialAggregateEnvelope, PartialAggregateField, PlanError,
+    execute_metadata, plan, plan_explain, plan_metadata, render,
 };
 use pylon_sql::{AggFunc, JoinKind, Span};
 use pylon_table::testing::{FixtureSpec, write_fixture_table};
@@ -109,7 +110,7 @@ fn plans_extract_substr_and_count_distinct() {
 fn partial_aggregate_envelope_round_trips_arrow_schema() {
     let (_dir, format) = fixture();
     let pipeline = plan(
-        "SELECT b, COUNT(*), SUM(c), MIN(c), MAX(c), AVG(c) FROM t GROUP BY b",
+        "SELECT b, COUNT(DISTINCT a), COUNT(*), SUM(c), MIN(c), MAX(c), AVG(c) FROM t GROUP BY b",
         &format,
     )
     .unwrap();
@@ -124,6 +125,7 @@ fn partial_aggregate_envelope_round_trips_arrow_schema() {
             .map(|value| value.kind)
             .collect::<Vec<_>>(),
         [
+            PartialAggKind::CountDistinct,
             PartialAggKind::Count,
             PartialAggKind::Sum,
             PartialAggKind::Min,
@@ -139,6 +141,102 @@ fn partial_aggregate_envelope_round_trips_arrow_schema() {
         .expect("partial schema metadata");
     assert_eq!(round_trip, envelope);
     assert_eq!(round_trip.schema().unwrap().as_ref(), schema.as_ref());
+}
+
+#[test]
+fn partial_aggregate_envelope_round_trips_key_type_matrix() {
+    let key_types = [
+        DataType::Boolean,
+        DataType::Date32,
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        DataType::Decimal128(10, 2),
+    ];
+    let envelope = PartialAggregateEnvelope {
+        keys: key_types
+            .iter()
+            .enumerate()
+            .map(|(index, data_type)| PartialAggregateField {
+                name: format!("pylon_key_{index}"),
+                data_type: WireDataType::try_from(data_type).unwrap(),
+            })
+            .collect(),
+        values: Vec::new(),
+    };
+
+    let schema = envelope.schema().unwrap();
+    let round_trip = PartialAggregateEnvelope::from_schema(&schema)
+        .unwrap()
+        .expect("partial schema metadata");
+    assert_eq!(round_trip, envelope);
+    assert_eq!(round_trip.schema().unwrap(), schema);
+}
+
+#[test]
+fn partial_aggregate_spec_outputs_every_kind_in_order() {
+    let (_dir, format) = fixture();
+    let pipeline = plan(
+        "SELECT b, COUNT(DISTINCT a), COUNT(*), SUM(c), MIN(c), MAX(c), AVG(c) FROM t GROUP BY b",
+        &format,
+    )
+    .unwrap();
+    let final_spec = pipeline.aggregate.clone().unwrap();
+    let partial = pylon_plan::partial_aggregate_spec(&final_spec).unwrap();
+
+    assert_eq!(
+        partial
+            .aggs
+            .iter()
+            .map(|agg| agg.partial_role)
+            .collect::<Vec<_>>(),
+        [
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::CountDistinct
+            )),
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::Count
+            )),
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::Sum
+            )),
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::Min
+            )),
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::Max
+            )),
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::AvgSum
+            )),
+            Some(pylon_plan::PartialAggregateRole::Output(
+                PartialAggKind::AvgCount
+            )),
+        ]
+    );
+    assert_eq!(
+        pylon_plan::partial_aggregate_schema(&partial)
+            .unwrap()
+            .as_ref(),
+        partial.schema.as_ref()
+    );
+}
+
+#[test]
+fn partial_aggregate_merge_functions_cover_every_kind() {
+    let expectations = [
+        (PartialAggKind::CountDistinct, AggFunc::Count),
+        (PartialAggKind::Count, AggFunc::Sum),
+        (PartialAggKind::Sum, AggFunc::Sum),
+        (PartialAggKind::Min, AggFunc::Min),
+        (PartialAggKind::Max, AggFunc::Max),
+        (PartialAggKind::AvgSum, AggFunc::Sum),
+        (PartialAggKind::AvgCount, AggFunc::Sum),
+    ];
+
+    assert!(
+        expectations
+            .iter()
+            .all(|(kind, expected)| kind.merge_func() == *expected)
+    );
 }
 
 #[test]
