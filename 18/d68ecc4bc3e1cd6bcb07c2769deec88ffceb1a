@@ -1,0 +1,23 @@
+docs/benchmarks/issue-57-nested-aggregate.md
+  s_92828fa5b7f557::t_858a646d9a2716 16-17,22-24
+  s_92828fa5b7f557::t_28403b7e999bc2 1-15,18-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "18d68ecc4bc3e1cd6bcb07c2769deec88ffceb1a",
+  "prompts": {},
+  "sessions": {
+    "s_92828fa5b7f557": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29848-c1da-7681-b169-d6ec8bc84a91",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_858a646d9a2716": 6
+  }
+}
