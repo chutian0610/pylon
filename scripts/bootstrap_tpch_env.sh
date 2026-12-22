@@ -4,10 +4,16 @@ set -euo pipefail
 BASE_URL="${PYLON_LAKEKEEPER_URL:-http://localhost:8181}"
 MINIO_URL="${PYLON_MINIO_URL:-http://minio:9000}"
 MINIO_USER="${PYLON_MINIO_USER:-pylon}"
+MINIO_PASSWORD="${MINIO_PASSWORD:-${PYLON_MINIO_PASSWORD:-}}"
 MINIO_BUCKET="${PYLON_MINIO_BUCKET:-pylon}"
 WAREHOUSE="${PYLON_ICEBERG_WAREHOUSE_NAME:-pylon}"
 CLIENT_MINIO_URL="${PYLON_ICEBERG_S3_ENDPOINT:-http://127.0.0.1:9000}"
 MINIO_IMAGE="ghcr.io/teableio/minio:RELEASE.2025-04-22T22-12-26Z"
+
+if [[ -z "$MINIO_PASSWORD" ]]; then
+  echo "bootstrap_tpch_env: MINIO_PASSWORD or PYLON_MINIO_PASSWORD must be non-empty" >&2
+  exit 1
+fi
 
 for _ in $(seq 1 30); do
   if curl -fsS "$BASE_URL/health" >/dev/null; then
