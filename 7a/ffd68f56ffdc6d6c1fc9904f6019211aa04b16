@@ -1,0 +1,31 @@
+scripts/bootstrap_tpch_env.sh
+  s_92828fa5b7f557::t_df64c665d5f9f4 7,13-16
+  s_92828fa5b7f557::t_7cdf2788f13896 17
+.github/workflows/m3-acceptance.yml
+  s_92828fa5b7f557::t_df64c665d5f9f4 18,21,24-49,52
+AGENTS.md
+  s_92828fa5b7f557::t_df64c665d5f9f4 18-22
+docs/adr/0010-parallel-aggregate-determinism.md
+  s_92828fa5b7f557::t_df64c665d5f9f4 1-18
+docs/agents/verification.md
+  s_92828fa5b7f557::t_df64c665d5f9f4 1-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "7affd68f56ffdc6d6c1fc9904f6019211aa04b16",
+  "prompts": {},
+  "sessions": {
+    "s_92828fa5b7f557": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29848-c1da-7681-b169-d6ec8bc84a91",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_df64c665d5f9f4": 16
+  }
+}
