@@ -1,0 +1,24 @@
+docs/adr/0011-tpch-q3-deterministic-tie-break.md
+  s_69ea75522ff366::t_238de83df0c943 1-30
+scripts/tpch_queries.py
+  s_69ea75522ff366::t_238de83df0c943 94-96
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "7f376881d20516d303fb1708e79bd0a0065a0b0b",
+  "prompts": {},
+  "sessions": {
+    "s_69ea75522ff366": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29db5-06e4-74b2-96db-e50ae49014db",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_238de83df0c943": 2
+  }
+}
