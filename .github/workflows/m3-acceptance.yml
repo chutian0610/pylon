@@ -15,12 +15,41 @@ on:
           - "1"
   pull_request:
     types:
+      - opened
       - labeled
       - synchronize
+      - reopened
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    outputs:
+      relevant: ${{ steps.detect.outputs.relevant }}
+    steps:
+      - name: Detect relevant changes
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ contains(github.event.pull_request.labels.*.name, 'ci-m3') }}" == "true" ]]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          files="$(gh api --paginate \
+            "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+            --jq '.[].filename')"
+
+          if grep -Eq '^(\.github/workflows/m3-acceptance\.yml|scripts/(m3_acceptance|test_m3_acceptance|generate_tpch|duckdb_oracle|tpch_queries)\.py|scripts/run_m3_acceptance\.sh|crates/(pylon-distributed|pylon-exec|pylon-worker)/.+)$' <<<"$files"; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+          fi
+
   acceptance:
     runs-on: ubuntu-latest
+    needs: changes
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-m3')
     env:
       PYLON_TPCH_SCALE_FACTOR: ${{ github.event_name == 'workflow_dispatch' && inputs.scale-factor || '0.01' }}

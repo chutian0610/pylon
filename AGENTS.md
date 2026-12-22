@@ -15,3 +15,8 @@ Default five-role vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `
 ### Domain docs
 
 Single-context: one `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### Verification
+
+Keep review and issue-closure evidence durable in the repository, CI, or issue
+tracker. See `docs/agents/verification.md`.
