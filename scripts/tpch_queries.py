@@ -91,6 +91,9 @@ LIMIT 100
     ),
     3: TpcHQuery(
         "shipping priority",
+        # Q3 deliberately adds a final deterministic l_orderkey tie-break.
+        # Keep it unless ADR-0011 is revised or superseded:
+        # docs/adr/0011-tpch-q3-deterministic-tie-break.md
         """
 SELECT l_orderkey,
        SUM(l_extendedprice * (1 - l_discount)) AS revenue,
