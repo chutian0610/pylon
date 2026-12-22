@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::File;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayRef, AsArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
@@ -132,6 +132,34 @@ fn decimal_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
     .unwrap();
     std::fs::create_dir_all(dir.path().join("payments")).unwrap();
     let file = File::create(dir.path().join("payments").join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    (dir, format)
+}
+
+fn float_fixture() -> (tempfile::TempDir, ParquetDirFormat) {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("amount", DataType::Float64, false),
+    ]));
+    let rows_per_group = 64;
+    let ids = Int64Array::from(
+        (0..rows_per_group * 2)
+            .map(|row| ((row % 2) + 1) as i64)
+            .collect::<Vec<_>>(),
+    );
+    let amounts = Float64Array::from(
+        (0..rows_per_group * 2)
+            .map(|row| row as f64 / 10.0)
+            .collect::<Vec<_>>(),
+    );
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(amounts)]).unwrap();
+    std::fs::create_dir_all(dir.path().join("float_values")).unwrap();
+    let file = File::create(dir.path().join("float_values").join("part-00.parquet")).unwrap();
     let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
@@ -811,6 +839,61 @@ fn nested_decimal_aggregates_preserve_types_and_values() {
 }
 
 #[test]
+fn q15_like_nested_aggregate_applies_max_to_grouped_sum() {
+    let (_dir, format) = decimal_fixture();
+    let result = run(
+        "SELECT MAX(total) AS top_total FROM ( \
+           SELECT account, SUM(amount) AS total FROM payments GROUP BY account) totals",
+        &format,
+        &PipelineDriver::default(),
+    );
+    assert_eq!(names(&result), ["top_total"]);
+    assert_eq!(
+        result.schema_ref().field(0).data_type(),
+        &DataType::Decimal128(38, 2)
+    );
+    let total = result
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(total.value(0), 400);
+}
+
+#[test]
+fn parallel_nested_float_aggregates_match_expected_across_runs() {
+    let (_dir, format) = float_fixture();
+    let driver = PipelineDriver {
+        morsel_rows: 1,
+        queue_depth: 1,
+        ..PipelineDriver::default()
+    };
+    let sql = "SELECT id, SUM(total) AS total FROM ( \
+                 SELECT id, SUM(amount) AS total FROM float_values GROUP BY id) totals \
+               GROUP BY id ORDER BY id";
+    let first = run(sql, &format, &driver);
+    let expected_total: f64 = (0..128).map(|row| row as f64 / 10.0).sum();
+    for _ in 0..8 {
+        let next = run(sql, &format, &driver);
+        assert_eq!(first.schema_ref(), next.schema_ref());
+        let next_values = next.column(1).as_primitive::<Float64Type>().values();
+        for (left, right) in first
+            .column(1)
+            .as_primitive::<Float64Type>()
+            .values()
+            .iter()
+            .zip(next_values)
+        {
+            assert!((left - right).abs() <= 1e-12);
+        }
+        let observed_total: f64 = next_values.iter().sum();
+        assert!((observed_total - expected_total).abs() <= 1e-9);
+    }
+    assert_eq!(names(&first), ["id", "total"]);
+    assert_eq!(i64s(&first, 0), [1, 2]);
+}
+
+#[test]
 fn nested_aggregate_stage_error_propagates_without_hanging() {
     let (_dir, format) = language_fixture();
     let mut pipeline = plan(
@@ -846,6 +929,74 @@ fn nested_aggregate_stage_error_propagates_without_hanging() {
         ),
         "{error:?}"
     );
+}
+
+#[test]
+fn nested_aggregate_backpressures_single_slot_input_queue() {
+    let (_dir, format) = language_fixture();
+    let driver = PipelineDriver {
+        morsel_rows: 1,
+        queue_depth: 1,
+        compute_threads: 4,
+        ..PipelineDriver::default()
+    };
+    let sql = "SELECT id, COUNT(*) AS rows FROM ( \
+                 SELECT id, SUM(amount) AS total FROM language_values GROUP BY id) totals \
+                 GROUP BY id ORDER BY id";
+    let result = run(sql, &format, &driver);
+    assert_eq!(names(&result), ["id", "rows"]);
+    assert_eq!(i64s(&result, 0), [1, 2, 3, 4]);
+    assert_eq!(i64s(&result, 1), [1, 1, 1, 1]);
+}
+
+#[test]
+#[ignore = "targeted perf evidence; run with cargo test -p pylon-exec --release -- --ignored --nocapture"]
+fn nested_aggregate_parallel_materialization_timing_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("amount", DataType::Int64, false),
+    ]));
+    const ROWS: usize = 1_000_000;
+    let ids = Int64Array::from(
+        (0..ROWS)
+            .map(|row| (row % 100_000) as i64)
+            .collect::<Vec<_>>(),
+    );
+    let amounts = Int64Array::from((0..ROWS).map(|row| row as i64 % 97).collect::<Vec<_>>());
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(amounts)]).unwrap();
+    std::fs::create_dir_all(dir.path().join("large_values")).unwrap();
+    let file = File::create(dir.path().join("large_values").join("part-00.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let format = ParquetDirFormat::new(dir.path());
+    let sql = "SELECT SUM(total) AS all_total FROM ( \
+                 SELECT id, SUM(amount) AS total FROM large_values GROUP BY id) totals";
+    let expected_total: i64 = (0..ROWS).map(|row| (row % 97) as i64).sum();
+    let mut timings = HashMap::new();
+    for worker_count in [1, 4] {
+        let driver = PipelineDriver {
+            compute_threads: worker_count,
+            ..PipelineDriver::default()
+        };
+        run(sql, &format, &driver);
+        let samples = (0..5)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let result = run(sql, &format, &driver);
+                assert_eq!(result.num_rows(), 1);
+                assert_eq!(i64s(&result, 0), [expected_total]);
+                started.elapsed().as_secs_f64() * 1_000.0
+            })
+            .collect::<Vec<_>>();
+        timings.insert(worker_count, samples);
+    }
+    for (worker_count, mut samples) in timings {
+        samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
+        println!("worker_count={worker_count} median_ms={:.3}", samples[2]);
+    }
 }
 
 #[test]

@@ -499,10 +499,27 @@ struct AggValue {
     min_max: Option<Value>,
 }
 
+type AggregateGroups = Vec<Arc<Mutex<HashMap<Vec<u8>, Vec<AggValue>>>>>;
+
+#[derive(Debug)]
+struct AggregateRunStats {
+    #[cfg_attr(not(test), expect(dead_code))]
+    max_input_queue: usize,
+}
+
 pub(crate) struct HashAggregateState {
     arg_types: Vec<arrow::datatypes::DataType>,
     spec: pylon_plan::AggregateSpec,
-    groups: Mutex<HashMap<Vec<u8>, Vec<AggValue>>>,
+    groups: Mutex<AggregateGroups>,
+}
+
+const AGGREGATE_GROUP_SHARDS: usize = 64;
+
+fn group_shard(key: &[u8]) -> usize {
+    key.iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    }) as usize
+        % AGGREGATE_GROUP_SHARDS
 }
 
 #[allow(clippy::result_large_err)]
@@ -804,7 +821,11 @@ impl HashAggregateState {
         Self {
             arg_types,
             spec: spec.clone(),
-            groups: Mutex::new(HashMap::new()),
+            groups: Mutex::new(
+                (0..AGGREGATE_GROUP_SHARDS)
+                    .map(|_| Arc::new(Mutex::new(HashMap::new())))
+                    .collect(),
+            ),
         }
     }
 
@@ -813,7 +834,9 @@ impl HashAggregateState {
             .groups
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .iter()
+            .cloned()
+            .collect();
         HashAggregateState {
             arg_types: self.arg_types.clone(),
             spec: self.spec.clone(),
@@ -910,120 +933,159 @@ impl HashAggregateState {
                 .map_or(Vec::new(), |rows| rows.row(row).data().to_vec());
             encoded_keys.push((key, row));
         }
+        let mut local_groups: HashMap<Vec<u8>, Vec<usize>> =
+            HashMap::with_capacity(morsel.num_rows());
         for (key, row) in encoded_keys {
-            let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
-            let states = groups.entry(key).or_default();
-            if states.len() < self.spec.aggs.len() {
-                states.resize_with(self.spec.aggs.len(), AggValue::default);
+            local_groups.entry(key).or_default().push(row);
+        }
+        self.merge_local_rows(local_groups, &arg_arrays, &distinct_rows)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn merge_local_rows(
+        &self,
+        local_groups: HashMap<Vec<u8>, Vec<usize>>,
+        arg_arrays: &[Option<ArrayRef>],
+        distinct_rows: &[Option<arrow::row::Rows>],
+    ) -> Result<(), ExecError> {
+        let mut buckets = (0..AGGREGATE_GROUP_SHARDS)
+            .map(|_| HashMap::new())
+            .collect::<Vec<_>>();
+        for (key, rows) in local_groups {
+            buckets[group_shard(&key)].insert(key, rows);
+        }
+        let shards = self
+            .groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for (shard, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
             }
-            for (agg_index, agg) in self.spec.aggs.iter().enumerate() {
-                let state = &mut states[agg_index];
-                match agg.func {
-                    AggFunc::Count => {
-                        if let Some(array) = &arg_arrays[agg_index] {
-                            if !array.is_null(row) {
-                                if agg.distinct {
-                                    if agg.partial_role
-                                        == Some(PartialAggregateRole::Payload(
-                                            PartialAggKind::CountDistinct,
-                                        ))
-                                    {
-                                        let values = array
-                                            .as_any()
-                                            .downcast_ref::<arrow::array::BinaryArray>()
-                                            .ok_or_else(|| {
-                                                ExecError::Internal(
-                                                    "distinct aggregate partial requires Binary"
-                                                        .into(),
-                                                )
-                                            })?;
-                                        if !values.is_null(row) {
-                                            let blob = values.value(row);
-                                            for value in decode_distinct_blob(blob)? {
-                                                state
-                                                    .distinct
-                                                    .get_or_insert_default()
-                                                    .insert(value);
-                                            }
+            let mut groups = shards[shard].lock().unwrap_or_else(PoisonError::into_inner);
+            for (key, rows) in bucket {
+                let values = groups.entry(key).or_default();
+                if values.len() < self.spec.aggs.len() {
+                    values.resize_with(self.spec.aggs.len(), AggValue::default);
+                }
+                for &row in &rows {
+                    Self::update_row(self, values, arg_arrays, distinct_rows, row)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn update_row(
+        aggregate: &Self,
+        values: &mut [AggValue],
+        arg_arrays: &[Option<ArrayRef>],
+        distinct_rows: &[Option<arrow::row::Rows>],
+        row: usize,
+    ) -> Result<(), ExecError> {
+        for (agg_index, agg) in aggregate.spec.aggs.iter().enumerate() {
+            let state = &mut values[agg_index];
+            match agg.func {
+                AggFunc::Count => {
+                    if let Some(array) = &arg_arrays[agg_index] {
+                        if !array.is_null(row) {
+                            if agg.distinct {
+                                if agg.partial_role
+                                    == Some(PartialAggregateRole::Payload(
+                                        PartialAggKind::CountDistinct,
+                                    ))
+                                {
+                                    let values = array
+                                        .as_any()
+                                        .downcast_ref::<arrow::array::BinaryArray>()
+                                        .ok_or_else(|| {
+                                            ExecError::Internal(
+                                                "distinct aggregate partial requires Binary".into(),
+                                            )
+                                        })?;
+                                    if !values.is_null(row) {
+                                        let blob = values.value(row);
+                                        for value in decode_distinct_blob(blob)? {
+                                            state.distinct.get_or_insert_default().insert(value);
                                         }
-                                    } else {
-                                        let rows = distinct_rows[agg_index]
-                                            .as_ref()
-                                            .expect("distinct aggregate rows");
-                                        state
-                                            .distinct
-                                            .get_or_insert_default()
-                                            .insert(rows.row(row).data().to_vec());
                                     }
                                 } else {
-                                    state.count += 1;
+                                    let rows = distinct_rows[agg_index]
+                                        .as_ref()
+                                        .expect("distinct aggregate rows");
+                                    state
+                                        .distinct
+                                        .get_or_insert_default()
+                                        .insert(rows.row(row).data().to_vec());
                                 }
+                            } else {
+                                state.count += 1;
                             }
-                        } else {
-                            state.count += 1;
                         }
+                    } else {
+                        state.count += 1;
                     }
-                    AggFunc::Sum | AggFunc::Avg => {
-                        let Some(array) = arg_arrays[agg_index].as_ref() else {
-                            continue;
-                        };
-                        let Some(value) =
-                            Value::from_arrow(array.as_ref(), row, &self.arg_types[agg_index])
-                        else {
-                            continue;
-                        };
-                        match value {
-                            Value::Int(value) => {
-                                state.sum_i64 += value;
-                                state.sum_f64 += value as f64;
-                            }
-                            Value::Float(value) => state.sum_f64 += value,
-                            Value::Decimal(value) => {
-                                let input_scale = decimal_scale(&self.arg_types[agg_index])?;
-                                if agg.func == AggFunc::Sum {
-                                    let output_scale = decimal_scale(&agg.data_type)?;
-                                    let normalized =
-                                        scale_decimal(value, input_scale, output_scale, "SUM")?;
-                                    state.sum_decimal = state
-                                        .sum_decimal
-                                        .checked_add(normalized)
-                                        .ok_or_else(|| {
+                }
+                AggFunc::Sum | AggFunc::Avg => {
+                    let Some(array) = arg_arrays[agg_index].as_ref() else {
+                        continue;
+                    };
+                    let Some(value) =
+                        Value::from_arrow(array.as_ref(), row, &aggregate.arg_types[agg_index])
+                    else {
+                        continue;
+                    };
+                    match value {
+                        Value::Int(value) => {
+                            state.sum_i64 += value;
+                            state.sum_f64 += value as f64;
+                        }
+                        Value::Float(value) => state.sum_f64 += value,
+                        Value::Decimal(value) => {
+                            let input_scale = decimal_scale(&aggregate.arg_types[agg_index])?;
+                            if agg.func == AggFunc::Sum {
+                                let output_scale = decimal_scale(&agg.data_type)?;
+                                let normalized =
+                                    scale_decimal(value, input_scale, output_scale, "SUM")?;
+                                state.sum_decimal =
+                                    state.sum_decimal.checked_add(normalized).ok_or_else(|| {
                                         ExecError::Operator(
                                             "Aggregate: SUM decimal overflow".into(),
                                         )
                                     })?;
-                                } else {
-                                    state.avg_decimal_count += 1;
-                                    state.sum_decimal =
-                                        state.sum_decimal.checked_add(value).ok_or_else(|| {
-                                            ExecError::Operator(
-                                                "Aggregate: AVG decimal overflow".into(),
-                                            )
-                                        })?;
-                                }
+                            } else {
+                                state.avg_decimal_count += 1;
+                                state.sum_decimal =
+                                    state.sum_decimal.checked_add(value).ok_or_else(|| {
+                                        ExecError::Operator(
+                                            "Aggregate: AVG decimal overflow".into(),
+                                        )
+                                    })?;
                             }
                         }
                     }
-                    AggFunc::Min | AggFunc::Max => {
-                        let Some(array) = arg_arrays[agg_index].as_ref() else {
-                            continue;
-                        };
-                        let Some(value) =
-                            Value::from_arrow(array.as_ref(), row, &self.arg_types[agg_index])
-                        else {
-                            continue;
-                        };
-                        state.min_max = Some(match state.min_max.take() {
-                            None => value,
-                            Some(current) => {
-                                let replace = match agg.func {
-                                    AggFunc::Min => value < current,
-                                    _ => value > current,
-                                };
-                                if replace { value } else { current }
-                            }
-                        });
-                    }
+                }
+                AggFunc::Min | AggFunc::Max => {
+                    let Some(array) = arg_arrays[agg_index].as_ref() else {
+                        continue;
+                    };
+                    let Some(value) =
+                        Value::from_arrow(array.as_ref(), row, &aggregate.arg_types[agg_index])
+                    else {
+                        continue;
+                    };
+                    state.min_max = Some(match state.min_max.take() {
+                        None => value,
+                        Some(current) => {
+                            let replace = match agg.func {
+                                AggFunc::Min => value < current,
+                                _ => value > current,
+                            };
+                            if replace { value } else { current }
+                        }
+                    });
                 }
             }
         }
@@ -1036,8 +1098,16 @@ impl HashAggregateState {
             .groups
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if groups.is_empty() && self.spec.keys.is_empty() {
+            .iter()
+            .map(|groups| {
+                groups
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        let group_count = groups.iter().map(HashMap::len).sum::<usize>();
+        if group_count == 0 && self.spec.keys.is_empty() {
             let arrays = self
                 .spec
                 .aggs
@@ -1062,9 +1132,15 @@ impl HashAggregateState {
                 .map_err(|err| ExecError::Operator(format!("Aggregate: {err}")))?;
             return Ok(vec![batch]);
         }
-        let mut keys = Vec::with_capacity(groups.len());
-        let mut values = Vec::with_capacity(groups.len());
-        for (key, mut value) in groups {
+        let mut group_states = groups
+            .iter()
+            .flatten()
+            .map(|(key, values)| (key.clone(), values.clone()))
+            .collect::<Vec<_>>();
+        group_states.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let mut keys = Vec::with_capacity(group_states.len());
+        let mut values = Vec::with_capacity(group_states.len());
+        for (key, mut value) in group_states {
             let required = self.spec.aggs.len();
             if value.len() < required {
                 value.resize_with(required, AggValue::default);
@@ -1093,11 +1169,8 @@ impl PipelineDriver {
     }
 
     fn compute_worker_count(&self, state: &State) -> usize {
-        if state.aggregate.is_some() {
-            1
-        } else {
-            self.compute_threads.max(1)
-        }
+        let _ = state;
+        self.compute_threads.max(1)
     }
 
     #[allow(clippy::result_large_err)]
@@ -1178,7 +1251,7 @@ impl PipelineDriver {
         &self,
         batches: Vec<RecordBatch>,
         state: Arc<HashAggregateState>,
-    ) -> Result<(), ExecError> {
+    ) -> Result<AggregateRunStats, ExecError> {
         let (input_tx, input_rx) = async_channel::bounded::<RecordBatch>(self.queue_depth.max(1));
         let stop = Arc::new(AtomicBool::new(false));
         let failure: Failure = Arc::default();
@@ -1219,10 +1292,12 @@ impl PipelineDriver {
         }
         drop(input_rx);
 
+        let mut max_input_queue = 0;
         for batch in batches {
             if stop.load(Ordering::Acquire) {
                 break;
             }
+            max_input_queue = max_input_queue.max(input_tx.len());
             if input_tx.send_blocking(batch).is_err() {
                 break;
             }
@@ -1244,7 +1319,7 @@ impl PipelineDriver {
         {
             return Err(err);
         }
-        Ok(())
+        Ok(AggregateRunStats { max_input_queue })
     }
 
     /// 内层聚合已由前一 stage 并行更新；这里把中间结果送入外层聚合 stage。
@@ -1970,7 +2045,9 @@ fn snapshot_for_finalize(state: &HashAggregateState) -> HashAggregateState {
         .groups
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
     HashAggregateState {
         arg_types: state.arg_types.clone(),
         spec: state.spec.clone(),
@@ -2245,4 +2322,69 @@ fn merge_aggregate_spec(
         },
         post_projection,
     })
+}
+
+#[cfg(test)]
+mod aggregate_tests {
+    use super::*;
+    use arrow::array::Int64Array;
+
+    #[test]
+    fn aggregate_input_queue_peak_stays_bounded() {
+        let schema = Arc::new(Schema::new(vec![
+            arrow::datatypes::Field::new("id", DataType::Int64, false),
+            arrow::datatypes::Field::new("amount", DataType::Int64, false),
+        ]));
+        let key = Expr::column(0, "id", DataType::Int64);
+        let arg = Expr::column(1, "amount", DataType::Int64);
+        let spec = pylon_plan::AggregateSpec {
+            keys: vec![key],
+            aggs: vec![AggExpr {
+                func: AggFunc::Sum,
+                arg: Some(arg),
+                distinct: false,
+                name: "sum".into(),
+                data_type: DataType::Int64,
+                partial_role: None,
+            }],
+            schema: Arc::new(Schema::new(vec![
+                arrow::datatypes::Field::new("id", DataType::Int64, false),
+                arrow::datatypes::Field::new("sum", DataType::Int64, true),
+            ])),
+        };
+        let state = Arc::new(HashAggregateState::new(&spec));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1; 10])),
+                Arc::new(Int64Array::from(vec![1; 10])),
+            ],
+        )
+        .unwrap();
+        let driver = PipelineDriver {
+            queue_depth: 1,
+            compute_threads: 2,
+            ..PipelineDriver::default()
+        };
+        let stats = driver
+            .run_aggregate_updates(vec![batch; 32], state.clone())
+            .unwrap();
+        assert!(
+            stats.max_input_queue <= 1,
+            "input queue peak was {}",
+            stats.max_input_queue
+        );
+        let result = state.finalize().unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].num_rows(), 1);
+        assert_eq!(
+            result[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            320
+        );
+    }
 }
