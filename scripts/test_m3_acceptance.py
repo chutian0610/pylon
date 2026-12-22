@@ -170,8 +170,29 @@ class ProcessFailureArtifactTests(unittest.TestCase):
                 passed = run_full_checks(root, root)
 
             self.assertFalse(passed)
-            for check_name in ("join-type-error", "worker-unreachable"):
-                self.assertTrue((root / "failures" / check_name / "pylon.stderr").is_file())
+            self.assertFalse((root / "failures" / "worker-unreachable").exists())
+            self.assertTrue((root / "failures" / "join-type-error" / "pylon.stderr").is_file())
+
+    def test_worker_and_join_diagnostic_checks_pass(self) -> None:
+        worker_unreachable = subprocess.CompletedProcess(
+            ["./target/debug/pylon", "--remote", "SELECT 1"],
+            1,
+            "",
+            "worker 127.0.0.1:1 is unreachable: transport error\n",
+        )
+        join_type_error = subprocess.CompletedProcess(
+            ["./target/debug/pylon", "SELECT n.n_name FROM nation JOIN region ON n_nationkey = r_name"],
+            1,
+            "",
+            "cannot compare Int64 with Utf8\n",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            with patch("m3_acceptance.subprocess.run", side_effect=[worker_unreachable, join_type_error]):
+                passed = run_full_checks(root, root)
+
+            self.assertTrue(passed)
+            self.assertFalse((root / "failures").exists())
 
 
 class ScaleFactorTests(unittest.TestCase):

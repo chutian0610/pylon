@@ -377,8 +377,8 @@ def run_full_checks(data_dir: pathlib.Path, log_dir: pathlib.Path) -> bool:
         },
     )
     unreachable_passed = (
-        unreachable.returncode == 0
-        and unreachable.stderr.strip()
+        unreachable.returncode != 0
+        and bool(unreachable.stderr.strip())
         and "worker 127.0.0.1:1 is unreachable" in unreachable.stderr
     )
     if not unreachable_passed:
