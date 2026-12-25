@@ -1,0 +1,35 @@
+docs/adr/0012-partial-aggregate-wire-same-version-contract.md
+  s_b8af48d4da6d42::t_ff6ad943a709a6 1-31
+crates/pylon-distributed/tests/typed_partial_aggregate.rs
+  s_b8af48d4da6d42::t_d43c223c43e8a6 75-78,80-95,97-98,101-102
+  s_b8af48d4da6d42::t_c48ecd869095fd 49
+  s_b8af48d4da6d42::t_716261b3dcd69b 96,99-100
+  s_b8af48d4da6d42::t_2b74108d38e88c 26-30
+  s_7d7b1b3058e834::t_bfca4617cd8f83 103
+  s_b8af48d4da6d42::t_4e46644c2d5ee3 1
+  s_b8af48d4da6d42::t_a7570ea234f45c 24-25,33,40,43-48,79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6d473897bf591d4deee927e7b9cd2cc19e31cf04",
+  "prompts": {},
+  "sessions": {
+    "s_7d7b1b3058e834": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ac1d-040a-7453-938e-3f3aa5f6aaef",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": "chutian0610 <victorchu0610@outlook.com>"
+    },
+    "s_b8af48d4da6d42": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ac1c-7083-7562-88e6-f5a12a3c2376",
+        "model": "zcode/GLM-5.3-Flash"
+      },
+      "human_author": null
+    }
+  }
+}
